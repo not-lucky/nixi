@@ -1,0 +1,7 @@
+/target
+/result
+/result-*
+/.cache
+*.swp
+*~
+.DS_Store
