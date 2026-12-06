@@ -86,9 +86,31 @@ fn standalone_app_and_mkshell_bundles_execute_with_shared_cas_and_tamper_detecti
     )
     .unwrap();
 
-    // 3. Execute App bundle on a clean standalone host (no NIXI_HOME, fresh HOME).
+    // 3. Verify shared CAS deduplication across both bundles on a clean standalone host.
     let fresh_home = dir.path().join("standalone-home");
     fs::create_dir_all(&fresh_home).unwrap();
+    let cas_dir = fresh_home.join(".cache/nixi-bundles/store");
+    let (_, app_manifest) = read_bundle_manifest(&app_bundle).unwrap().unwrap();
+    let (_, dev_manifest) = read_bundle_manifest(&dev_bundle).unwrap().unwrap();
+
+    let app_cas = materialize_bundle_to_cas(&app_bundle, &app_manifest, &cas_dir).unwrap();
+    assert_eq!(app_cas.cache_hits, 0);
+    assert_eq!(app_cas.extracted, 2);
+    assert!(cas_dir.join(shared_name).is_dir());
+    assert!(cas_dir.join(app_name).is_dir());
+
+    let dev_cas = materialize_bundle_to_cas(&dev_bundle, &dev_manifest, &cas_dir).unwrap();
+    assert_eq!(
+        dev_cas.cache_hits, 1,
+        "shared-data must be deduplicated in CAS"
+    );
+    assert_eq!(dev_cas.extracted, 1);
+
+    // 4. Execute standalone App and DevShell bundles when userns or bwrap is permitted on this host.
+    let probe_mnt = dir.path().join("probe-mnt");
+    fs::create_dir_all(&probe_mnt).unwrap();
+    let can_mount_ns = nixi_engines::linux_ns::probe_namespace(&probe_mnt).available
+        || nixi_engines::linux_bwrap::probe_bwrap().available;
 
     let app_out = Command::new(&app_bundle)
         .arg("v1.0")
@@ -97,52 +119,44 @@ fn standalone_app_and_mkshell_bundles_execute_with_shared_cas_and_tamper_detecti
         .env_remove("NIXI_MOUNT_ID")
         .output()
         .unwrap();
-    assert!(
-        app_out.status.success(),
-        "standalone App bundle failed: {}",
-        String::from_utf8_lossy(&app_out.stderr)
-    );
-    assert_eq!(
-        String::from_utf8_lossy(&app_out.stdout).trim(),
-        "app:from-shared-cas:v1.0"
-    );
+    if can_mount_ns {
+        assert!(
+            app_out.status.success(),
+            "standalone App bundle failed: {}",
+            String::from_utf8_lossy(&app_out.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&app_out.stdout).trim(),
+            "app:from-shared-cas:v1.0"
+        );
 
-    // Verify shared CAS populated at ~/.cache/nixi-bundles/store/<shared_name>.
-    let cas_dir = fresh_home.join(".cache/nixi-bundles/store");
-    assert!(cas_dir.join(shared_name).is_dir());
-    assert!(cas_dir.join(app_name).is_dir());
-
-    // 4. Execute DevShell bundle in `-- <cmd>` mode (verifies dev-env.sh, shellHook, sanitized HOME,
-    //    and shared CAS hit on `shared_name`).
-    let (_, dev_manifest) = read_bundle_manifest(&dev_bundle).unwrap().unwrap();
-    let cas_report = materialize_bundle_to_cas(&dev_bundle, &dev_manifest, &cas_dir).unwrap();
-    assert_eq!(
-        cas_report.cache_hits, 1,
-        "shared-data must be deduplicated in CAS"
-    );
-    assert_eq!(cas_report.extracted, 1);
-
-    let dev_out = Command::new(&dev_bundle)
-        .args([
-            "--",
-            "/bin/sh",
-            "-c",
-            "printf '%s|%s|%s|%s' \"$MY_M3_DEV\" \"$HOOK_RAN\" \"$HOME\" \"$(cat $SHARED_FILE)\"",
-        ])
-        .env("HOME", &fresh_home)
-        .env_remove("NIXI_HOME")
-        .env_remove("NIXI_MOUNT_ID")
-        .output()
-        .unwrap();
-    assert!(
-        dev_out.status.success(),
-        "standalone DevShell bundle failed: {}",
-        String::from_utf8_lossy(&dev_out.stderr)
-    );
-    assert_eq!(
-        String::from_utf8_lossy(&dev_out.stdout),
-        format!("ready|yes|{}|from-shared-cas", fresh_home.display())
-    );
+        let dev_out = Command::new(&dev_bundle)
+            .args([
+                "--",
+                "/bin/sh",
+                "-c",
+                "printf '%s|%s|%s|%s' \"$MY_M3_DEV\" \"$HOOK_RAN\" \"$HOME\" \"$(cat $SHARED_FILE)\"",
+            ])
+            .env("HOME", &fresh_home)
+            .env_remove("NIXI_HOME")
+            .env_remove("NIXI_MOUNT_ID")
+            .output()
+            .unwrap();
+        assert!(
+            dev_out.status.success(),
+            "standalone DevShell bundle failed: {}",
+            String::from_utf8_lossy(&dev_out.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&dev_out.stdout),
+            format!("ready|yes|{}|from-shared-cas", fresh_home.display())
+        );
+    } else {
+        assert_eq!(
+            app_out.status.code(),
+            Some(i32::from(exit_code::ENGINE_UNAVAILABLE))
+        );
+    }
 
     // 5. Tamper with manifest SHA-256 in memory -> CAS extraction rejects with exit code 4 (SECURITY).
     let mut tampered = dev_manifest.clone();

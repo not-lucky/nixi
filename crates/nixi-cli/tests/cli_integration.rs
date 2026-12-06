@@ -116,15 +116,17 @@ fn portable_and_manual_symlink_dispatch_work_under_namespace_and_bwrap() {
     let stdout2 = String::from_utf8_lossy(&out2.stdout);
     assert!(stdout2.contains("nix-shell:-p git"), "stdout={stdout2}");
 
-    // Tier 2 host `/usr/bin/bwrap` when installed.
-    if std::path::Path::new("/usr/bin/bwrap").is_file() {
-        let out_bwrap = Command::new(NIXI_BIN)
-            .args(["nix-build", "--version"])
-            .env("HOME", &home)
-            .env("NIXI_HOME", &nixi_home)
-            .env("NIXI_ENGINE", "bwrap")
-            .output()
-            .unwrap();
+    // Tier 2 host `/usr/bin/bwrap` when actually permitted on this host (Ubuntu 24.04 AppArmor
+    // runners may restrict bwrap uid_map, in which case forced NIXI_ENGINE=bwrap must exit 3).
+    let bwrap_probe = nixi_engines::linux_bwrap::probe_bwrap();
+    let out_bwrap = Command::new(NIXI_BIN)
+        .args(["nix-build", "--version"])
+        .env("HOME", &home)
+        .env("NIXI_HOME", &nixi_home)
+        .env("NIXI_ENGINE", "bwrap")
+        .output()
+        .unwrap();
+    if bwrap_probe.available {
         assert_eq!(
             out_bwrap.status.code(),
             Some(0),
@@ -135,6 +137,11 @@ fn portable_and_manual_symlink_dispatch_work_under_namespace_and_bwrap() {
         assert!(
             stdout_b.contains("nix-build:--version"),
             "stdout={stdout_b}"
+        );
+    } else {
+        assert_eq!(
+            out_bwrap.status.code(),
+            Some(exit_code::ENGINE_UNAVAILABLE as i32)
         );
     }
 
