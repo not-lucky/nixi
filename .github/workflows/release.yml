@@ -150,12 +150,15 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           INPUT_TAG: ${{ inputs.tag }}
+          # The publish job runs without a repository checkout, so `gh` cannot
+          # infer the target repo from git remotes; pass it explicitly.
+          REPO: ${{ github.repository }}
         run: |
           TAG="${INPUT_TAG:-${GITHUB_REF_NAME}}"
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" artifacts/* --clobber
+          if gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1; then
+            gh release upload "$TAG" artifacts/* --clobber --repo "$REPO"
           else
-            gh release create "$TAG" artifacts/* \
+            gh release create "$TAG" artifacts/* --repo "$REPO" \
               --title "nixi $TAG" \
               --generate-notes
           fi
