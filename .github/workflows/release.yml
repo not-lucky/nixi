@@ -1,0 +1,156 @@
+name: Linux Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v0.5.0); defaults to current ref name"
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  verify:
+    name: Pre-Release Verification (Linux)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Cargo registry and target
+        uses: Swatinem/rust-cache@v2
+
+      - name: Verify formatting, clippy, and tests
+        run: |
+          cargo fmt --all --check
+          cargo clippy --workspace --all-targets --locked -- -D warnings
+          cargo test --workspace --all-targets --locked
+
+  build-linux:
+    name: Build Release Binary (${{ matrix.arch }}-linux)
+    needs: verify
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            target: x86_64-unknown-linux-musl
+            runner: ubuntu-24.04
+            cc_env: CC_x86_64_unknown_linux_musl
+            cc_bin: musl-gcc
+          - arch: aarch64
+            target: aarch64-unknown-linux-musl
+            runner: ubuntu-24.04-arm
+            cc_env: CC_aarch64_unknown_linux_musl
+            cc_bin: musl-gcc
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 25
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends musl-tools bubblewrap ca-certificates curl xz-utils
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Cache Cargo registry and target
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build verified Nix 2.36.0 + proot payload
+        run: ./scripts/build-payload.sh "${{ matrix.arch }}"
+
+      - name: Build static musl PIE release binary
+        env:
+          NIXI_PAYLOAD_PATH: ${{ github.workspace }}/.cache/payload/nixi-payload-${{ matrix.arch }}-linux.tar.gz
+          NIXI_EMBEDDED_NIX_VERSION: "2.36.0"
+        run: |
+          export "${{ matrix.cc_env }}=${{ matrix.cc_bin }}"
+          cargo build --release --target "${{ matrix.target }}" --locked
+          mkdir -p dist
+          cp "target/${{ matrix.target }}/release/nixi" "dist/nixi-${{ matrix.arch }}-linux"
+          chmod 0755 "dist/nixi-${{ matrix.arch }}-linux"
+          file "dist/nixi-${{ matrix.arch }}-linux"
+
+      - name: Smoke test release binary
+        run: |
+          set -euo pipefail
+          BIN="$PWD/dist/nixi-${{ matrix.arch }}-linux"
+          TEST_DIR="$(mktemp -d "$HOME/nixi-rel-smoke-XXXXXX")"
+          trap 'rm -rf "$TEST_DIR"' EXIT
+          export HOME="$TEST_DIR/home"
+          export NIXI_HOME="$HOME/.nixi"
+          mkdir -p "$HOME"
+          "$BIN" --version
+          "$BIN" --__nixi-internal-abi-check
+          OUT="$("$BIN" nix eval --expr '1 + 41')"
+          test "$OUT" = "42"
+
+      - name: Package tarball and checksums
+        run: |
+          cd dist
+          tar -czf "nixi-${{ matrix.arch }}-linux.tar.gz" "nixi-${{ matrix.arch }}-linux"
+          sha256sum "nixi-${{ matrix.arch }}-linux" "nixi-${{ matrix.arch }}-linux.tar.gz" > "SHA256SUMS-${{ matrix.arch }}.txt"
+          cat "SHA256SUMS-${{ matrix.arch }}.txt"
+
+      - name: Upload release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.arch }}-linux
+          path: dist/*
+          retention-days: 7
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: build-linux
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - name: Download all Linux release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: Assemble combined SHA256SUMS.txt
+        run: |
+          cd artifacts
+          cat SHA256SUMS-x86_64.txt SHA256SUMS-aarch64.txt > SHA256SUMS.txt
+          rm -f SHA256SUMS-x86_64.txt SHA256SUMS-aarch64.txt
+          sha256sum -c SHA256SUMS.txt
+          ls -lh
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          TAG="${INPUT_TAG:-${GITHUB_REF_NAME}}"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" artifacts/* --clobber
+          else
+            gh release create "$TAG" artifacts/* \
+              --title "nixi $TAG" \
+              --generate-notes
+          fi

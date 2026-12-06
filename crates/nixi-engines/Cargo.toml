@@ -1,0 +1,19 @@
+[package]
+name = "nixi-engines"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+nixi-core.workspace = true
+nixi-platform.workspace = true
+nixi-store.workspace = true
+libc.workspace = true
+sha2.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

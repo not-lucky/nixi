@@ -1,0 +1,60 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/nixi-core",
+    "crates/nixi-platform",
+    "crates/nixi-store",
+    "crates/nixi-engines",
+    "crates/nixi-cli",
+]
+
+[workspace.package]
+version = "0.5.0"
+edition = "2024"
+rust-version = "1.100"
+license = "MIT OR Apache-2.0"
+
+[workspace.dependencies]
+nixi-core = { path = "crates/nixi-core" }
+nixi-platform = { path = "crates/nixi-platform" }
+nixi-store = { path = "crates/nixi-store" }
+nixi-engines = { path = "crates/nixi-engines" }
+
+libc = "0.2"
+sha2 = "0.10"
+ring = "0.17"
+tar = { version = "0.4", default-features = false }
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+lzma-rust2 = { version = "0.15", default-features = false, features = ["std", "xz"] }
+ruzstd = { version = "0.8", default-features = false, features = ["std"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-pki-types = "1"
+
+# Dev-only dependencies
+tempfile = "3"
+rcgen = { version = "0.13", default-features = false, features = ["ring", "pem"] }
+
+[workspace.lints.rust]
+unsafe_code = "deny"
+unsafe_op_in_unsafe_fn = "deny"
+
+[workspace.lints.clippy]
+undocumented_unsafe_blocks = "deny"
+unwrap_used = "deny"
+expect_used = "deny"
+
+[profile.dev.package."*"]
+debug = false
+
+[profile.release]
+opt-level = 2
+lto = false
+codegen-units = 16
+panic = "abort"
+strip = "symbols"
+
+[profile.release.package.rustls]
+opt-level = 1
+
+[profile.release.package.rustls-webpki]
+opt-level = 1
