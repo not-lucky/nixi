@@ -26,16 +26,15 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install Linux musl cross toolchains
+      - name: Install bubblewrap
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends musl-tools gcc-aarch64-linux-gnu bubblewrap
+          sudo apt-get install -y --no-install-recommends bubblewrap
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
-          targets: x86_64-unknown-linux-musl, aarch64-unknown-linux-musl
 
       - name: Cache Cargo registry and target
         uses: Swatinem/rust-cache@v2
@@ -49,10 +48,6 @@ jobs:
       - name: Run workspace tests
         run: cargo test --workspace --all-targets --locked
 
-      - name: Cross-check aarch64-unknown-linux-musl
-        env:
-          CC_aarch64_unknown_linux_musl: aarch64-linux-gnu-gcc
-        run: cargo check --workspace --target aarch64-unknown-linux-musl --locked
 
   build-and-smoke:
     name: Build & Smoke Test (${{ matrix.arch }}-linux)
