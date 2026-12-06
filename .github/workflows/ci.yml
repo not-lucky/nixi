@@ -29,7 +29,7 @@ jobs:
       - name: Install Linux musl cross toolchains
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends musl-tools gcc-aarch64-linux-gnu
+          sudo apt-get install -y --no-install-recommends musl-tools gcc-aarch64-linux-gnu bubblewrap
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable

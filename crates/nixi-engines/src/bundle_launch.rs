@@ -18,6 +18,7 @@ use nixi_store::bundler::{
     BundleManifest, BundleMode, materialize_bundle_to_cas, resolve_bundle_cas_dir,
 };
 
+use crate::linux_bwrap::{exec_in_bwrap, probe_bwrap};
 use crate::linux_ns::{exec_in_namespace, probe_namespace};
 
 /// Executes a standalone single-file `nixi` bundle (`App` or `DevShell` dual mode).
@@ -53,6 +54,17 @@ pub fn exec_standalone_bundle(
     let ns = probe_namespace(&bundle_paths.run_mnt_dir());
     if ns.available {
         return Err(exec_in_namespace(
+            &bundle_paths,
+            &program,
+            &argv,
+            env_pairs,
+            diag,
+        ));
+    }
+
+    let bwrap = probe_bwrap();
+    if bwrap.available {
+        return Err(exec_in_bwrap(
             &bundle_paths,
             &program,
             &argv,

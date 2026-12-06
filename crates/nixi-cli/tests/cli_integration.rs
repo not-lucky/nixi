@@ -82,7 +82,7 @@ fn portable_and_manual_symlink_dispatch_work_under_namespace_and_bwrap() {
         .args(["nix", "eval", "--expr", "1+1"])
         .env("HOME", &home)
         .env("NIXI_HOME", &nixi_home)
-        .env("NIXI_ENGINE", "namespace")
+        .env_remove("NIXI_ENGINE")
         .output()
         .unwrap();
     assert_eq!(
@@ -92,10 +92,7 @@ fn portable_and_manual_symlink_dispatch_work_under_namespace_and_bwrap() {
         String::from_utf8_lossy(&out.stderr)
     );
     let stdout = String::from_utf8_lossy(&out.stdout);
-    assert!(
-        stdout.contains("/bin/nix:eval --expr 1+1"),
-        "stdout={stdout}"
-    );
+    assert!(stdout.contains("nix:eval --expr 1+1"), "stdout={stdout}");
 
     // Manual symlink mode (`ln -s nixi nix-shell`) preserving argv[0] verbatim.
     let link_dir = tmp.path().join("links");
@@ -107,7 +104,7 @@ fn portable_and_manual_symlink_dispatch_work_under_namespace_and_bwrap() {
         .args(["-p", "git"])
         .env("HOME", &home)
         .env("NIXI_HOME", &nixi_home)
-        .env("NIXI_ENGINE", "namespace")
+        .env_remove("NIXI_ENGINE")
         .output()
         .unwrap();
     assert_eq!(
@@ -263,7 +260,7 @@ fn parallel_16_way_cold_bootstrap_with_genuine_lock_contention() {
             .args(["nix", "eval", "--expr", &format!("{i}+{i}")])
             .env("HOME", &home)
             .env("NIXI_HOME", &nixi_home)
-            .env("NIXI_ENGINE", "namespace")
+            .env_remove("NIXI_ENGINE")
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
@@ -374,7 +371,7 @@ fn sigkill_mid_extraction_is_swept_and_recovered_cleanly() {
         .args(["nix", "eval", "--expr", "42"])
         .env("HOME", &home)
         .env("NIXI_HOME", &nixi_home)
-        .env("NIXI_ENGINE", "namespace")
+        .env_remove("NIXI_ENGINE")
         .output()
         .unwrap();
     assert_eq!(

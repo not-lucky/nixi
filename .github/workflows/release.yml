@@ -27,6 +27,11 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      - name: Install bubblewrap for Ubuntu 24.04 AppArmor engine tests
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends bubblewrap
+
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
