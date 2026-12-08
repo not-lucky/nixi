@@ -37,6 +37,72 @@ const HOST_CA_CANDIDATES: [&str; 4] = [
     "/etc/ssl/cert.pem",
 ];
 
+#[allow(unsafe_code)] // Scoped strictly to getifaddrs(3)/freeifaddrs(3) interface enumeration.
+mod sys {
+    struct IfAddrsGuard(*mut libc::ifaddrs);
+
+    impl Drop for IfAddrsGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                // SAFETY: `self.0` was allocated by `libc::getifaddrs` and is freed exactly once.
+                unsafe {
+                    libc::freeifaddrs(self.0);
+                }
+            }
+        }
+    }
+
+    pub fn has_non_loopback_network_interface() -> bool {
+        let mut addrs: *mut libc::ifaddrs = std::ptr::null_mut();
+        // SAFETY: `&raw mut addrs` is a valid aligned out-pointer for `libc::getifaddrs`.
+        if unsafe { libc::getifaddrs(&raw mut addrs) } != 0 {
+            return true;
+        }
+        let _guard = IfAddrsGuard(addrs);
+
+        let mut cur = addrs;
+        while !cur.is_null() {
+            // SAFETY: `cur` is a non-null node in the linked list returned by `getifaddrs`.
+            let ifa = unsafe { &*cur };
+            if !ifa.ifa_addr.is_null() {
+                // SAFETY: `ifa.ifa_addr` is a valid `sockaddr` pointer for this interface entry.
+                let family = i32::from(unsafe { (*ifa.ifa_addr).sa_family });
+                if family == libc::AF_INET {
+                    // SAFETY: `family == AF_INET` guarantees `ifa_addr` points to a `sockaddr_in`.
+                    let sin = unsafe {
+                        std::ptr::read_unaligned(ifa.ifa_addr.cast::<libc::sockaddr_in>())
+                    };
+                    if u32::from_be(sin.sin_addr.s_addr) != libc::INADDR_LOOPBACK {
+                        return true;
+                    }
+                } else if family == libc::AF_INET6 {
+                    // SAFETY: `family == AF_INET6` guarantees `ifa_addr` points to a `sockaddr_in6`.
+                    let sin6 = unsafe {
+                        std::ptr::read_unaligned(ifa.ifa_addr.cast::<libc::sockaddr_in6>())
+                    };
+                    let segs = sin6.sin6_addr.s6_addr;
+                    let is_loopback = segs == [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+                    let is_link_local = segs[0] == 0xfe && (segs[1] & 0xc0) == 0x80;
+                    if !is_loopback && !is_link_local {
+                        return true;
+                    }
+                }
+            }
+            cur = ifa.ifa_next;
+        }
+        false
+    }
+}
+
+/// Returns `true` if the host exposes at least one non-loopback IPv4 or non-loopback/non-link-local
+/// IPv6 address via `getifaddrs(3)` (mirroring Nix 2.36.0's `haveInternet()` check).
+///
+/// Returns `true` if `getifaddrs(3)` fails, matching Nix's fail-open behavior.
+#[must_use]
+pub fn has_non_loopback_network_interface() -> bool {
+    sys::has_non_loopback_network_interface()
+}
+
 static CRYPTO_PROVIDER_INIT: Once = Once::new();
 
 #[allow(deprecated)] // rustls 0.23.48 deprecates ring in favor of aws-lc-rs, which requires cmake/C++ on musl.

@@ -298,6 +298,33 @@ pub fn build_nix_env(
     env
 }
 
+/// Prevents Nix 2.36.0's `haveInternet()` heuristic from false-negativing on loopback-only
+/// VMs/containers (where HTTPS works via transparent routing/vsock but `getifaddrs(3)` only
+/// sees `lo`).
+///
+/// Nix 2.36.0 checks `getEnv(var).has_value()` across the 8 standard proxy variables (excluding
+/// `no_proxy`/`NO_PROXY`), so setting `ftp_proxy=""` when no proxy variable is already present
+/// makes `haveInternet()` return `true` without affecting HTTP/HTTPS/FTP traffic (empty proxy
+/// strings disable proxying in libcurl and other clients).
+pub fn apply_loopback_net_workaround(env: &mut Vec<(OsString, OsString)>) {
+    const NIX_PROXY_VARS: [&str; 8] = [
+        "http_proxy",
+        "https_proxy",
+        "ftp_proxy",
+        "all_proxy",
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "FTP_PROXY",
+        "ALL_PROXY",
+    ];
+    let has_proxy = env
+        .iter()
+        .any(|(k, _)| NIX_PROXY_VARS.iter().any(|p| k == p));
+    if !has_proxy {
+        env.push((OsString::from("ftp_proxy"), OsString::new()));
+    }
+}
+
 /// Applies mandatory `rewrite`-mode `NIX_REMOTE` and appends proxy `NIX_CONFIG` lines at the
 /// **END** of `NIX_CONFIG` (after any user `NIX_CONFIG` lines) so user settings cannot bypass
 /// `substituters`, `extra-substituters =`, `accept-flake-config = false`, or `max-jobs = 0`.
@@ -484,5 +511,19 @@ mod tests {
                 "custom-1:AAAA=".to_string()
             ]
         );
+    }
+
+    #[test]
+    fn loopback_net_workaround_sets_empty_ftp_proxy_only_when_no_proxy_set() {
+        let mut env = vec![(OsString::from("NO_PROXY"), OsString::from("localhost"))];
+        apply_loopback_net_workaround(&mut env);
+        assert!(env.iter().any(|(k, v)| k == "ftp_proxy" && v.is_empty()));
+
+        let mut env_with_proxy = vec![(
+            OsString::from("HTTPS_PROXY"),
+            OsString::from("http://proxy:8080"),
+        )];
+        apply_loopback_net_workaround(&mut env_with_proxy);
+        assert!(!env_with_proxy.iter().any(|(k, _)| k == "ftp_proxy"));
     }
 }

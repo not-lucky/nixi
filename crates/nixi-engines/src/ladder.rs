@@ -12,9 +12,11 @@ use nixi_core::error::{NixiError, Result};
 use nixi_core::paths::NixiPaths;
 use nixi_platform::fs::{session_id, stat_dev_ino};
 use nixi_platform::locks::{DEFAULT_LOCK_TIMEOUT, FileLock};
-use nixi_platform::network::{discover_host_ca_bundle, resolve_ca_bundle};
+use nixi_platform::network::{
+    discover_host_ca_bundle, has_non_loopback_network_interface, resolve_ca_bundle,
+};
 use nixi_platform::process::{exec_replace, format_envp};
-use nixi_store::config::{SandboxMode, build_nix_env};
+use nixi_store::config::{SandboxMode, apply_loopback_net_workaround, build_nix_env};
 
 use crate::host_nix::{detect_host_nix, exec_host_passthrough};
 use crate::linux_bwrap::{exec_in_bwrap, probe_bwrap};
@@ -139,7 +141,7 @@ pub fn exec_nix_command(
         _ => SandboxMode::False,
     };
 
-    let env_pairs = build_nix_env(
+    let mut env_pairs = build_nix_env(
         paths,
         cfg.home_dir.as_deref(),
         ca_bundle.as_deref(),
@@ -147,6 +149,9 @@ pub fn exec_nix_command(
         None,
         &base_env,
     );
+    if !has_non_loopback_network_interface() {
+        apply_loopback_net_workaround(&mut env_pairs);
+    }
 
     let program = paths.runtime_bin(cmd_name);
     match selected.engine {
