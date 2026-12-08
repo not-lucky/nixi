@@ -196,7 +196,7 @@ dependencies = [
 
 [[package]]
 name = "nixi-cli"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "flate2",
  "nixi-core",
@@ -214,11 +214,11 @@ dependencies = [
 
 [[package]]
 name = "nixi-core"
-version = "0.5.0"
+version = "0.5.1"
 
 [[package]]
 name = "nixi-engines"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "libc",
  "nixi-core",
@@ -230,7 +230,7 @@ dependencies = [
 
 [[package]]
 name = "nixi-platform"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "libc",
  "nixi-core",
@@ -242,7 +242,7 @@ dependencies = [
 
 [[package]]
 name = "nixi-store"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "flate2",
  "lzma-rust2",
