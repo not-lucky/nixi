@@ -48,7 +48,7 @@ pub fn exec_standalone_bundle(
 
     let (program, argv) = build_bundle_exec_command(&manifest.mode, user_args);
     let env_pairs: Vec<(OsString, OsString)> = std::env::vars_os()
-        .filter(|(k, _)| k != "LD_LIBRARY_PATH")
+        .filter(|(k, _)| k != "LD_LIBRARY_PATH" && k != "BASH_ENV" && k != "ENV")
         .collect();
 
     let ns = probe_namespace(&bundle_paths.run_mnt_dir());

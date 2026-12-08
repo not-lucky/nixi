@@ -171,7 +171,9 @@ fn dedup_preserve_order(items: &mut Vec<String>) {
 /// Builds the child environment pairs for invoking Nix without mutating the current process env.
 ///
 /// - Preserves `TERM`, `LANG`/`LC_*`, `XDG_*`, `SSH_AUTH_SOCK`, and proxy variables.
-/// - Strips `LD_LIBRARY_PATH` inside the Nix invocation to prevent host ABI collisions.
+/// - Strips `LD_LIBRARY_PATH` inside the Nix invocation to prevent host ABI collisions,
+///   and strips `BASH_ENV` / `ENV` so non-interactive Nix/wrapper bash scripts (such as
+///   `nix develop --command` and `gcc-wrapper`) never source host RC files that hijack `PWD`.
 /// - Sets `NIX_USER_CONF_FILES` so user `~/.config/nix/nix.conf` takes precedence over `$NIXI_HOME/etc/nix.conf`.
 /// - Sets `NIX_PATH` to `nixpkgs=flake:nixpkgs` (prepending `~/.nix-defexpr/channels` if present) when unset.
 /// - Sets `NIX_SSL_CERT_FILE` and dynamic `NIX_CONFIG` (`sandbox`), preserving user `NIX_CONFIG`.
@@ -193,8 +195,10 @@ pub fn build_nix_env(
     let mut existing_nix_config: Option<OsString> = None;
 
     for (k, v) in base_env {
-        if k == "LD_LIBRARY_PATH" {
-            // Strip incompatible host LD_LIBRARY_PATH inside Nix store binary invocation (specs/03 §2).
+        if k == "LD_LIBRARY_PATH" || k == "BASH_ENV" || k == "ENV" {
+            // Strip host LD_LIBRARY_PATH (ABI collisions) and BASH_ENV/ENV (which cause
+            // non-interactive bash scripts like `nix develop --command` and Nixpkgs `gcc-wrapper`
+            // to source host RC files that can `cd` away from the caller's working directory).
             continue;
         }
         if k == "PATH" {
@@ -371,6 +375,14 @@ mod tests {
                 OsString::from("/bad/lib"),
             ),
             (
+                OsString::from("BASH_ENV"),
+                OsString::from("/home/alice/.bashrc"),
+            ),
+            (
+                OsString::from("ENV"),
+                OsString::from("/home/alice/.profile"),
+            ),
+            (
                 OsString::from("HTTPS_PROXY"),
                 OsString::from("http://proxy:8080"),
             ),
@@ -385,6 +397,8 @@ mod tests {
         );
 
         assert!(!env.iter().any(|(k, _)| k == "LD_LIBRARY_PATH"));
+        assert!(!env.iter().any(|(k, _)| k == "BASH_ENV"));
+        assert!(!env.iter().any(|(k, _)| k == "ENV"));
         assert!(
             env.iter()
                 .any(|(k, v)| k == "HTTPS_PROXY" && v == "http://proxy:8080")

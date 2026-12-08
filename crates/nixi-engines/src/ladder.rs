@@ -48,7 +48,9 @@ pub fn try_nested_short_circuit(
         return None;
     }
 
-    let env_pairs: Vec<(OsString, OsString)> = std::env::vars_os().collect();
+    let env_pairs: Vec<(OsString, OsString)> = std::env::vars_os()
+        .filter(|(k, _)| k != "BASH_ENV" && k != "ENV")
+        .collect();
     let envp = format_envp(&env_pairs);
     Some(exec_replace(&program, argv, &envp))
 }
@@ -274,20 +276,20 @@ pub fn exec_profile_binary(
         return Err(exec_replace(&target, argv, &envp));
     }
 
+    // Strip host LD_LIBRARY_PATH (ABI clashes) and BASH_ENV/ENV (which hijack PWD inside
+    // Nixpkgs bash wrappers like gcc-wrapper), without polluting PATH with libexec/nix helpers.
+    let clean_env: Vec<(OsString, OsString)> = base_env
+        .into_iter()
+        .filter(|(k, _)| k != "LD_LIBRARY_PATH" && k != "BASH_ENV" && k != "ENV")
+        .collect();
+
     // 3. Resolve active engine.
     let selected = resolve_engine(cfg, paths, build_id, diag)?;
     if selected.engine == EngineKind::Rewrite {
         return Err(exec_profile_binary_rewrite(
-            paths, home_dir, bin_name, argv, &base_env,
+            paths, home_dir, bin_name, argv, &clean_env,
         ));
     }
-
-    // Strip host LD_LIBRARY_PATH to prevent ABI clashes with Nix store ELF binaries,
-    // without polluting PATH with internal nixi libexec/nix helpers.
-    let clean_env: Vec<(OsString, OsString)> = base_env
-        .into_iter()
-        .filter(|(k, _)| k != "LD_LIBRARY_PATH")
-        .collect();
     let target = locate_profile_bin_virtual(home_dir, bin_name);
 
     match selected.engine {
