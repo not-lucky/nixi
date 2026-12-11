@@ -839,8 +839,9 @@ fn dev_exec_caches_print_dev_env_invalidates_on_stale_store_or_lock_and_guards_n
     // Replace runtime/current/bin/nix with a stub that increments counter_file on `print-dev-env`.
     let nix_bin = nixi_home.join("runtime/current/bin/nix");
     let stub = format!(
-        "#!/bin/sh\nif [ \"$1\" = \"print-dev-env\" ]; then\n  c=0\n  [ -f \"{cnt}\" ] && c=$(cat \"{cnt}\")\n  echo $((c + 1)) > \"{cnt}\"\n  echo \"export DEV_EXEC_TEST_VAR='from-dev-env'\"\n  echo \"export PATH='/nix/store/aaa111-mocktool/bin:$PATH'\"\n  exit 0\nfi\necho \"unexpected:$*\" >&2\nexit 1\n",
-        cnt = counter_file.display()
+        "#!/bin/sh\nif [ \"$1\" = \"print-dev-env\" ]; then\n  c=0\n  [ -f \"{cnt}\" ] && c=$(cat \"{cnt}\")\n  echo $((c + 1)) > \"{cnt}\"\n  echo \"export DEV_EXEC_TEST_VAR='from-dev-env'\"\n  echo \"export PATH='/nix/store/aaa111-mocktool/bin:{tool_bin}:$PATH'\"\n  exit 0\nfi\necho \"unexpected:$*\" >&2\nexit 1\n",
+        cnt = counter_file.display(),
+        tool_bin = tool_bin.display()
     );
     fs::write(&nix_bin, stub).unwrap();
     fs::set_permissions(&nix_bin, fs::Permissions::from_mode(0o755)).unwrap();
@@ -999,8 +1000,9 @@ fn gc_pins_flake_roots_sweeps_stale_origins_and_reports_dry_run_and_freed_bytes(
     // Replace runtime/current/bin/nix with a stub handling `develop --profile` and `store gc`.
     let nix_bin = nixi_home.join("runtime/current/bin/nix");
     let stub = format!(
-        "#!/bin/sh\necho \"$*\" >> \"{log}\"\nif [ \"$1\" = \"develop\" ]; then\n  exit 0\nfi\nif [ \"$1\" = \"store\" ] && [ \"$2\" = \"gc\" ]; then\n  if [ \"$3\" = \"--dry-run\" ]; then\n    echo \"/nix/store/zzz999-garbage\"\n    exit 0\n  fi\n  rm -rf /nix/store/zzz999-garbage\n  exit 0\nfi\nexit 1\n",
-        log = log_file.display()
+        "#!/bin/sh\necho \"$*\" >> \"{log}\"\nif [ \"$1\" = \"develop\" ]; then\n  exit 0\nfi\nif [ \"$1\" = \"store\" ] && [ \"$2\" = \"gc\" ]; then\n  if [ \"$3\" = \"--dry-run\" ]; then\n    echo \"/nix/store/zzz999-garbage\"\n    exit 0\n  fi\n  rm -rf /nix/store/zzz999-garbage \"{garbage}\"\n  exit 0\nfi\nexit 1\n",
+        log = log_file.display(),
+        garbage = garbage.display()
     );
     fs::write(&nix_bin, stub).unwrap();
     fs::set_permissions(&nix_bin, fs::Permissions::from_mode(0o755)).unwrap();
