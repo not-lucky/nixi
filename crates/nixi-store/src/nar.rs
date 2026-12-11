@@ -101,8 +101,30 @@ impl<R: Read> HashingReader<R> {
     }
 
     fn expect_token(&mut self, expected: &[u8]) -> Result<()> {
-        let actual = self.read_token()?;
-        if actual != expected {
+        let len = self.read_u64_le()?;
+        if len != expected.len() as u64 {
+            return Err(NixiError::general(format!(
+                "unexpected NAR token (expected '{}')",
+                String::from_utf8_lossy(expected)
+            )));
+        }
+        if expected.len() <= 32 {
+            let mut stack_buf = [0u8; 32];
+            let slice = &mut stack_buf[..expected.len()];
+            self.read_exact_checked(slice)?;
+            self.read_padding(len)?;
+            if slice != expected {
+                return Err(NixiError::general(format!(
+                    "unexpected NAR token (expected '{}')",
+                    String::from_utf8_lossy(expected)
+                )));
+            }
+            return Ok(());
+        }
+        let mut heap_buf = vec![0u8; expected.len()];
+        self.read_exact_checked(&mut heap_buf)?;
+        self.read_padding(len)?;
+        if heap_buf.as_slice() != expected {
             return Err(NixiError::general(format!(
                 "unexpected NAR token (expected '{}')",
                 String::from_utf8_lossy(expected)
@@ -198,8 +220,18 @@ const fn padding_len(len: u64) -> usize {
 /// Enforces `max_bytes` on the uncompressed input stream and validates all entry names and
 /// symlink targets against directory traversal escapes.
 pub fn rewrite_nar_stream<R: Read, W: Write>(
-    reader: R,
-    writer: W,
+    mut reader: R,
+    mut writer: W,
+    target_prefix: &[u8; 10],
+    max_bytes: u64,
+) -> Result<NarRewriteStats> {
+    rewrite_nar_stream_inner(&mut reader, &mut writer, target_prefix, max_bytes)
+}
+
+/// Non-generic core avoids monomorphizing the full NAR state machine for every `(R, W)` pair.
+fn rewrite_nar_stream_inner(
+    reader: &mut dyn Read,
+    writer: &mut dyn Write,
     target_prefix: &[u8; 10],
     max_bytes: u64,
 ) -> Result<NarRewriteStats> {
@@ -210,11 +242,12 @@ pub fn rewrite_nar_stream<R: Read, W: Write>(
     }
     let mut hr = HashingReader::new(reader, max_bytes);
     let mut hw = HashingWriter::new(writer);
+    let mut scratch = vec![0u8; STREAM_BUF_SIZE + 9];
 
     hr.expect_token(b"nix-archive-1")?;
     hw.write_token(b"nix-archive-1")?;
 
-    rewrite_node(&mut hr, &mut hw, target_prefix, 0)?;
+    rewrite_node(&mut hr, &mut hw, target_prefix, &mut scratch, 0)?;
     hr.verify_eof()?;
 
     let (orig_sha256, orig_size) = hr.finalize();
@@ -227,10 +260,11 @@ pub fn rewrite_nar_stream<R: Read, W: Write>(
     })
 }
 
-fn rewrite_node<R: Read, W: Write>(
-    hr: &mut HashingReader<R>,
-    hw: &mut HashingWriter<W>,
+fn rewrite_node(
+    hr: &mut HashingReader<&mut dyn Read>,
+    hw: &mut HashingWriter<&mut dyn Write>,
     target_prefix: &[u8; 10],
+    scratch: &mut [u8],
     depth: usize,
 ) -> Result<()> {
     if depth > MAX_NAR_DEPTH {
@@ -248,9 +282,9 @@ fn rewrite_node<R: Read, W: Write>(
     hw.write_token(&node_type)?;
 
     match node_type.as_slice() {
-        b"regular" => rewrite_regular(hr, hw, target_prefix),
+        b"regular" => rewrite_regular(hr, hw, target_prefix, scratch),
         b"symlink" => rewrite_symlink(hr, hw, target_prefix, depth),
-        b"directory" => rewrite_directory(hr, hw, target_prefix, depth),
+        b"directory" => rewrite_directory(hr, hw, target_prefix, scratch, depth),
         _ => Err(NixiError::general(format!(
             "unsupported NAR node type '{}'",
             String::from_utf8_lossy(&node_type)
@@ -258,10 +292,11 @@ fn rewrite_node<R: Read, W: Write>(
     }
 }
 
-fn rewrite_regular<R: Read, W: Write>(
-    hr: &mut HashingReader<R>,
-    hw: &mut HashingWriter<W>,
+fn rewrite_regular(
+    hr: &mut HashingReader<&mut dyn Read>,
+    hw: &mut HashingWriter<&mut dyn Write>,
     target_prefix: &[u8; 10],
+    scratch: &mut [u8],
 ) -> Result<()> {
     let mut next = hr.read_token()?;
     if next == b"executable" {
@@ -280,7 +315,7 @@ fn rewrite_regular<R: Read, W: Write>(
     let content_len = hr.read_u64_le()?;
     hw.write_u64_le(content_len)?;
 
-    stream_rewrite_bytes(hr, hw, content_len, target_prefix)?;
+    stream_rewrite_bytes(hr, hw, content_len, target_prefix, scratch)?;
 
     hr.read_padding(content_len)?;
     hw.write_padding(content_len)?;
@@ -290,13 +325,13 @@ fn rewrite_regular<R: Read, W: Write>(
 
 /// Streams `remaining` bytes from `hr` to `hw`, replacing every 10-byte `/nix/store` occurrence
 /// with `target_prefix` while carrying a 9-byte sliding overlap across chunk boundaries.
-fn stream_rewrite_bytes<R: Read, W: Write>(
-    hr: &mut HashingReader<R>,
-    hw: &mut HashingWriter<W>,
+fn stream_rewrite_bytes(
+    hr: &mut HashingReader<&mut dyn Read>,
+    hw: &mut HashingWriter<&mut dyn Write>,
     mut remaining: u64,
     target_prefix: &[u8; 10],
+    buf: &mut [u8],
 ) -> Result<()> {
-    let mut buf = vec![0u8; STREAM_BUF_SIZE + 9];
     let mut carry_len = 0usize;
 
     while remaining > 0 {
@@ -308,9 +343,14 @@ fn stream_rewrite_bytes<R: Read, W: Write>(
         let total_len = carry_len + to_read;
         let window = &mut buf[..total_len];
 
-        // Replace all complete 10-byte matches in window.
+        // Jump directly to candidate '/' bytes so LLVM vectorizes scanning across non-matching spans.
         let mut i = 0usize;
         while i + 10 <= window.len() {
+            let search_end = window.len() - 9;
+            let Some(rel) = window[i..search_end].iter().position(|&b| b == b'/') else {
+                break;
+            };
+            i += rel;
             if &window[i..i + 10] == NIX_STORE_PREFIX {
                 window[i..i + 10].copy_from_slice(target_prefix);
                 i += 10;
@@ -339,9 +379,9 @@ fn stream_rewrite_bytes<R: Read, W: Write>(
     Ok(())
 }
 
-fn rewrite_symlink<R: Read, W: Write>(
-    hr: &mut HashingReader<R>,
-    hw: &mut HashingWriter<W>,
+fn rewrite_symlink(
+    hr: &mut HashingReader<&mut dyn Read>,
+    hw: &mut HashingWriter<&mut dyn Write>,
     target_prefix: &[u8; 10],
     depth: usize,
 ) -> Result<()> {
@@ -431,10 +471,11 @@ pub fn rewrite_and_validate_symlink_target(
     Ok(target.to_vec())
 }
 
-fn rewrite_directory<R: Read, W: Write>(
-    hr: &mut HashingReader<R>,
-    hw: &mut HashingWriter<W>,
+fn rewrite_directory(
+    hr: &mut HashingReader<&mut dyn Read>,
+    hw: &mut HashingWriter<&mut dyn Write>,
     target_prefix: &[u8; 10],
+    scratch: &mut [u8],
     depth: usize,
 ) -> Result<()> {
     let mut prev_name: Option<Vec<u8>> = None;
@@ -462,7 +503,7 @@ fn rewrite_directory<R: Read, W: Write>(
 
         hr.expect_token(b"node")?;
         hw.write_token(b"node")?;
-        rewrite_node(hr, hw, target_prefix, depth + 1)?;
+        rewrite_node(hr, hw, target_prefix, scratch, depth + 1)?;
 
         hr.expect_token(b")")?;
         hw.write_token(b")")?;
@@ -653,6 +694,76 @@ mod tests {
                 escape_abs.as_slice(),
                 &mut Vec::new(),
                 b"/tmp/n9zA1",
+                1024 * 1024
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn rewrites_prefix_at_every_chunk_boundary_offset() {
+        let target = b"/tmp/n1234";
+        for offset in 1..=10 {
+            let mut payload = vec![b'x'; STREAM_BUF_SIZE - offset];
+            payload.extend_from_slice(
+                b"/nix/store/00000000000000000000000000000000-split-test/bin/tool",
+            );
+            payload.extend_from_slice(b"tail/nix/store/11111111111111111111111111111111-end");
+
+            let nar = NarBuilder::single_regular(false, &payload);
+            let mut out = Vec::new();
+            let stats = rewrite_nar_stream(nar.as_slice(), &mut out, target, 1024 * 1024).unwrap();
+
+            assert_eq!(stats.orig_size, nar.len() as u64);
+            assert_eq!(stats.rewritten_size, out.len() as u64);
+            assert!(
+                out.windows(10).all(|w| w != b"/nix/store"),
+                "offset={offset} left /nix/store unrewritten"
+            );
+            assert!(
+                out.windows(20).any(|w| w == b"/tmp/n1234/000000000"),
+                "offset={offset} missing first rewritten store path"
+            );
+            assert!(
+                out.windows(20).any(|w| w == b"/tmp/n1234/111111111"),
+                "offset={offset} missing second rewritten store path"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_non_zero_padding_and_unsorted_directory_entries() {
+        // Regular file with 3-byte contents has 5 padding bytes; corrupting one must fail.
+        let mut nar = NarBuilder::single_regular(false, b"abc");
+        let last_non_close = nar.len() - 16 - 1; // padding byte right before final `)` token
+        nar[last_non_close] = 0x01;
+        assert!(
+            rewrite_nar_stream(nar.as_slice(), &mut Vec::new(), b"/tmp/n1234", 1024 * 1024)
+                .is_err()
+        );
+
+        // Unsorted directory entries must be rejected.
+        let unsorted = NarBuilder::directory(&[
+            (
+                b"z_file",
+                NarTestEntry::Regular {
+                    executable: false,
+                    contents: b"1",
+                },
+            ),
+            (
+                b"a_file",
+                NarTestEntry::Regular {
+                    executable: false,
+                    contents: b"2",
+                },
+            ),
+        ]);
+        assert!(
+            rewrite_nar_stream(
+                unsorted.as_slice(),
+                &mut Vec::new(),
+                b"/tmp/n1234",
                 1024 * 1024
             )
             .is_err()

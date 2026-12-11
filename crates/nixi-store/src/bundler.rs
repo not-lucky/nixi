@@ -203,21 +203,30 @@ pub fn inject_default_bundler_arg(
 pub fn sanitize_dev_env_script(raw_dev_env: &str) -> String {
     let mut out = String::with_capacity(raw_dev_env.len());
     for line in raw_dev_env.lines() {
-        let trimmed = line.trim_start();
-        let is_sanitized_assign = SANITIZED_HOST_VARS.iter().any(|var| {
-            trimmed.starts_with(&format!("{var}="))
-                || trimmed.starts_with(&format!("export {var}="))
-                || trimmed.starts_with(&format!("declare -x {var}="))
-                || trimmed.starts_with(&format!("declare -- {var}="))
-                || trimmed.starts_with(&format!("unset {var}"))
-        });
-        if is_sanitized_assign {
+        if is_sanitized_host_var_line(line.trim_start()) {
             continue;
         }
         out.push_str(line);
         out.push('\n');
     }
     out
+}
+
+/// Zero-allocation check for assignments or `unset` targeting ephemeral host variables.
+fn is_sanitized_host_var_line(trimmed: &str) -> bool {
+    if let Some(rest) = trimmed.strip_prefix("unset ") {
+        return SANITIZED_HOST_VARS.iter().any(|var| rest.starts_with(var));
+    }
+    let after_kw = trimmed
+        .strip_prefix("export ")
+        .or_else(|| trimmed.strip_prefix("declare -x "))
+        .or_else(|| trimmed.strip_prefix("declare -- "))
+        .unwrap_or(trimmed);
+    SANITIZED_HOST_VARS.iter().any(|var| {
+        after_kw
+            .strip_prefix(var)
+            .is_some_and(|tail| tail.starts_with('='))
+    })
 }
 
 /// Scans raw bytes (e.g., `dev-env.sh` or `shellHook`) for all `/nix/store/<32-nixbase32>-<name>`
@@ -228,6 +237,11 @@ pub fn scan_store_references(bytes: &[u8]) -> BTreeSet<String> {
     let mut refs = BTreeSet::new();
     let mut i = 0usize;
     while i + PREFIX.len() + 34 <= bytes.len() {
+        let search_end = bytes.len() - (PREFIX.len() + 33);
+        let Some(rel) = bytes[i..search_end].iter().position(|&b| b == b'/') else {
+            break;
+        };
+        i += rel;
         if &bytes[i..i + PREFIX.len()] == PREFIX {
             let start = i + PREFIX.len();
             let hash_slice = &bytes[start..start + 32];
@@ -972,5 +986,36 @@ MY_APP_FLAG='1'\n";
         let r2 = materialize_bundle_to_cas(&b2_path, &m2, &cas).unwrap();
         assert_eq!(r2.cache_hits, 1);
         assert_eq!(r2.extracted, 1);
+    }
+
+    #[test]
+    fn sanitize_dev_env_respects_var_boundaries_and_shell_forms() {
+        let raw = "\
+HOME='/home/builder'\n\
+HOME_DIR='/keep/home_dir'\n\
+export TMPDIR='/tmp/nix-build'\n\
+declare -x SHELL='/bin/sh'\n\
+declare -- PWD='/build'\n\
+  LOGNAME='builder'\n\
+unset USER\n\
+USER_AGENT='nixi/0.5'\n\
+SHELL_NAME='bash'\n";
+        let clean = sanitize_dev_env_script(raw);
+        assert!(!clean.contains("HOME='/home/builder'"));
+        assert!(!clean.contains("TMPDIR="));
+        assert!(!clean.contains("SHELL='/bin/sh'"));
+        assert!(!clean.contains("PWD="));
+        assert!(!clean.contains("LOGNAME="));
+        assert!(!clean.contains("unset USER"));
+        assert!(clean.contains("HOME_DIR='/keep/home_dir'"));
+        assert!(clean.contains("USER_AGENT='nixi/0.5'"));
+        assert!(clean.contains("SHELL_NAME='bash'"));
+
+        // Store reference scanner ignores short hashes and invalid nixbase32 chars (e/o/u/t).
+        let refs = scan_store_references(
+            b"/nix/store/short-pkg /nix/store/eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee-bad /nix/store/0123456789abcdfghijklmnpqrsvwxyz-good-1.0/bin",
+        );
+        assert_eq!(refs.len(), 1);
+        assert!(refs.contains("0123456789abcdfghijklmnpqrsvwxyz-good-1.0"));
     }
 }

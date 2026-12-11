@@ -41,6 +41,18 @@ pub fn try_nested_short_circuit(
     cmd_name: &str,
     argv: &[OsString],
 ) -> Option<NixiError> {
+    let base_env: Vec<(OsString, OsString)> = std::env::vars_os().collect();
+    try_nested_short_circuit_with_env(paths, cmd_name, argv, &base_env)
+}
+
+/// Variant of [`try_nested_short_circuit`] that uses caller-supplied `base_env` (e.g. after
+/// `--clean-dev-env` scrubbing).
+pub fn try_nested_short_circuit_with_env(
+    paths: &NixiPaths,
+    cmd_name: &str,
+    argv: &[OsString],
+    base_env: &[(OsString, OsString)],
+) -> Option<NixiError> {
     if !is_matching_nested_mount(paths) {
         return None;
     }
@@ -50,8 +62,10 @@ pub fn try_nested_short_circuit(
         return None;
     }
 
-    let env_pairs: Vec<(OsString, OsString)> = std::env::vars_os()
+    let env_pairs: Vec<(OsString, OsString)> = base_env
+        .iter()
         .filter(|(k, _)| k != "BASH_ENV" && k != "ENV")
+        .cloned()
         .collect();
     let envp = format_envp(&env_pairs);
     Some(exec_replace(&program, argv, &envp))
@@ -99,19 +113,32 @@ pub fn exec_nix_command(
     argv: &[OsString],
     diag: &mut Diag<'_>,
 ) -> Result<u8> {
+    let base_env: Vec<(OsString, OsString)> = std::env::vars_os().collect();
+    exec_nix_command_with_env(cfg, paths, build_id, cmd_name, argv, &base_env, diag)
+}
+
+/// Variant of [`exec_nix_command`] that uses caller-supplied `base_env` (e.g. after
+/// `--clean-dev-env` scrubbing).
+pub fn exec_nix_command_with_env(
+    cfg: &EnvConfig,
+    paths: &NixiPaths,
+    build_id: &str,
+    cmd_name: &str,
+    argv: &[OsString],
+    base_env: &[(OsString, OsString)],
+    diag: &mut Diag<'_>,
+) -> Result<u8> {
     // 1. Nested-invocation short-circuit (<1ms).
-    if let Some(err) = try_nested_short_circuit(paths, cmd_name, argv) {
+    if let Some(err) = try_nested_short_circuit_with_env(paths, cmd_name, argv, base_env) {
         return Err(err);
     }
-
-    let base_env: Vec<(OsString, OsString)> = std::env::vars_os().collect();
 
     // 2. Host `/nix` & NixOS clean passthrough when `NIXI_HOME` was NOT explicitly set and no engine forced.
     let host_nix = detect_host_nix();
     if !cfg.nixi_home_explicit && cfg.engine_override.is_none() && host_nix.passthrough_available()
     {
         return Err(exec_host_passthrough(
-            &host_nix, paths, cmd_name, argv, &base_env, diag,
+            &host_nix, paths, cmd_name, argv, base_env, diag,
         ));
     }
 
@@ -147,7 +174,7 @@ pub fn exec_nix_command(
         ca_bundle.as_deref(),
         sandbox_mode,
         None,
-        &base_env,
+        base_env,
     );
     if !has_non_loopback_network_interface() {
         apply_loopback_net_workaround(&mut env_pairs);
@@ -309,6 +336,63 @@ pub fn exec_profile_binary(
             diag,
         )),
         EngineKind::Rewrite => unreachable!(),
+        EngineKind::Vm | EngineKind::Wsl => Err(NixiError::engine_unavailable(format!(
+            "engine '{}' is not applicable on native Linux hosts",
+            selected.engine.as_str()
+        ))),
+    }
+}
+
+/// Executes an arbitrary host binary (e.g. `bash` for `nixi dev-exec`) with `/nix/store`
+/// mounted via the active Linux engine, skipping Nix evaluation overhead.
+pub fn exec_command_in_store(
+    cfg: &EnvConfig,
+    paths: &NixiPaths,
+    build_id: &str,
+    program: &Path,
+    argv: &[OsString],
+    base_env: &[(OsString, OsString)],
+    diag: &mut Diag<'_>,
+) -> Result<u8> {
+    if is_matching_nested_mount(paths) || is_host_passthrough_active(cfg) {
+        let envp = format_envp(base_env);
+        return Err(exec_replace(program, argv, &envp));
+    }
+
+    let clean_env: Vec<(OsString, OsString)> = base_env
+        .iter()
+        .filter(|(k, _)| k != "LD_LIBRARY_PATH" && k != "BASH_ENV" && k != "ENV")
+        .cloned()
+        .collect();
+
+    let selected = resolve_engine(cfg, paths, build_id, diag)?;
+    match selected.engine {
+        EngineKind::Namespace => Err(exec_in_namespace(paths, program, argv, clean_env, diag)),
+        EngineKind::Bwrap => Err(exec_in_bwrap(paths, program, argv, clean_env, diag)),
+        EngineKind::Proot => Err(exec_in_proot(
+            paths,
+            program,
+            argv,
+            clean_env,
+            selected.proot_no_seccomp,
+            diag,
+        )),
+        EngineKind::Rewrite => {
+            let proot = probe_proot(paths);
+            if proot.available {
+                Err(exec_in_proot(
+                    paths,
+                    program,
+                    argv,
+                    clean_env,
+                    proot.no_seccomp,
+                    diag,
+                ))
+            } else {
+                let envp = format_envp(&clean_env);
+                Err(exec_replace(program, argv, &envp))
+            }
+        }
         EngineKind::Vm | EngineKind::Wsl => Err(NixiError::engine_unavailable(format!(
             "engine '{}' is not applicable on native Linux hosts",
             selected.engine.as_str()

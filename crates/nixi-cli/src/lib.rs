@@ -2,8 +2,10 @@
 //! CLI dispatch, `nixi init`, `nixi uninstall`, `nixi doctor`, `nixi update`, profile shim
 //! synchronization, and embedded payload wiring.
 
+pub mod dev_exec;
 pub mod dispatch;
 pub mod doctor;
+pub mod gc;
 pub mod init;
 pub mod payload;
 
@@ -19,7 +21,8 @@ use nixi_core::paths::NixiPaths;
 use nixi_engines::agent::AgentServer;
 use nixi_engines::bundle_launch::exec_standalone_bundle;
 use nixi_engines::ladder::{
-    exec_nix_command, exec_profile_binary, is_host_passthrough_active, try_nested_short_circuit,
+    exec_nix_command_with_env, exec_profile_binary, is_host_passthrough_active,
+    try_nested_short_circuit_with_env,
 };
 use nixi_engines::linux_ns::run_internal_probe;
 use nixi_platform::network::resolve_ca_bundle;
@@ -27,14 +30,20 @@ use nixi_platform::process::run_supervised_child;
 use nixi_platform::signals;
 use nixi_store::bootstrap::ensure_bootstrapped;
 use nixi_store::bundler::{inject_default_bundler_arg, read_bundle_manifest};
+use nixi_store::dev_env::{
+    NESTED_SHELL_WARNING, inspect_nix_develop_args, is_in_nix_shell, scrub_outer_dev_env,
+};
 use nixi_store::profile::{
     is_managed_profile_binary, is_mutating_profile_command, sync_profile_shims,
 };
+use nixi_store::self_update::{SelfUpdateOptions, SelfUpdateOutcome, run_self_update};
 use nixi_store::update::{UpdateOptions, UpdateOutcome, run_atomic_update};
 use sha2::{Digest, Sha256};
 
+use crate::dev_exec::{DevExecArgs, run_dev_exec};
 use crate::dispatch::{Action, parse_argv, parse_cli_args, usage_text};
 use crate::doctor::run_doctor_with_format;
+use crate::gc::{GcArgs, run_gc};
 use crate::init::{resolve_shim_dir, run_init, run_uninstall};
 
 /// Runs `nixi` using the current process arguments and environment, returning a `u8` exit code.
@@ -275,6 +284,130 @@ fn dispatch_action(action: Action, stdout: &mut dyn Write, stderr: &mut dyn Writ
                 }
             }
         }
+        Action::SelfUpdate { check } => {
+            let cfg = match EnvConfig::from_process_env() {
+                Ok(c) => c,
+                Err(err) => {
+                    let _ = writeln_pipe_safe(stderr, &err.format_for_stderr(DebugLevel::Quiet));
+                    return err.exit_code();
+                }
+            };
+            let paths = NixiPaths::new(cfg.nixi_home.clone());
+            let current_exe = match std::env::current_exe() {
+                Ok(p) => p,
+                Err(e) => {
+                    let _ = writeln_pipe_safe(
+                        stderr,
+                        &format!("nixi: failed to locate current executable: {e}"),
+                    );
+                    return exit_code::GENERAL;
+                }
+            };
+            let fallback_ca = paths.fallback_ca_bundle();
+            let ca_bundle = resolve_ca_bundle(Some(&fallback_ca));
+            let opts = SelfUpdateOptions::production(current_exe, ca_bundle, check);
+            match run_self_update(&opts) {
+                Ok(SelfUpdateOutcome::AlreadyUpToDate {
+                    current_version,
+                    latest_version,
+                }) => {
+                    let _ = writeln_pipe_safe(
+                        stdout,
+                        &format!(
+                            "nixi v{current_version} is already up to date (latest: v{latest_version})."
+                        ),
+                    );
+                    exit_code::OK
+                }
+                Ok(SelfUpdateOutcome::UpdateAvailable {
+                    current_version,
+                    latest_version,
+                    asset_name,
+                }) => {
+                    let _ = writeln_pipe_safe(
+                        stdout,
+                        &format!(
+                            "Update available: nixi v{current_version} -> v{latest_version} ({asset_name})"
+                        ),
+                    );
+                    exit_code::OK
+                }
+                Ok(SelfUpdateOutcome::Updated {
+                    from_version,
+                    to_version,
+                    verified_checksum,
+                }) => {
+                    let suffix = if verified_checksum {
+                        " (SHA-256 verified)"
+                    } else {
+                        ""
+                    };
+                    let _ = writeln_pipe_safe(
+                        stdout,
+                        &format!("Updated nixi from v{from_version} to v{to_version}{suffix}."),
+                    );
+                    exit_code::OK
+                }
+                Err(err) => {
+                    let _ = writeln_pipe_safe(stderr, &err.format_for_stderr(cfg.debug));
+                    err.exit_code()
+                }
+            }
+        }
+        Action::Gc {
+            keep_flakes,
+            dry_run,
+        } => {
+            let cfg = match EnvConfig::from_process_env() {
+                Ok(c) => c,
+                Err(err) => {
+                    let _ = writeln_pipe_safe(stderr, &err.format_for_stderr(DebugLevel::Quiet));
+                    return err.exit_code();
+                }
+            };
+            let paths = NixiPaths::new(cfg.nixi_home.clone());
+            let args = GcArgs {
+                keep_flakes,
+                dry_run,
+            };
+            match run_gc(&cfg, &paths, &args, stdout, stderr) {
+                Ok(code) => code,
+                Err(err) => {
+                    let _ = writeln_pipe_safe(stderr, &err.format_for_stderr(cfg.debug));
+                    err.exit_code()
+                }
+            }
+        }
+        Action::DevExec {
+            flake_ref,
+            refresh,
+            clean_dev_env,
+            quiet,
+            command,
+        } => {
+            let cfg = match EnvConfig::from_process_env() {
+                Ok(c) => c,
+                Err(err) => {
+                    let _ = writeln_pipe_safe(stderr, &err.format_for_stderr(DebugLevel::Quiet));
+                    return err.exit_code();
+                }
+            };
+            let paths = NixiPaths::new(cfg.nixi_home.clone());
+            let args = DevExecArgs {
+                flake_ref,
+                refresh,
+                clean_dev_env,
+                quiet,
+                command,
+            };
+            match run_dev_exec(&cfg, &paths, &args, stderr) {
+                Ok(code) => code,
+                Err(err) => {
+                    let _ = writeln_pipe_safe(stderr, &err.format_for_stderr(cfg.debug));
+                    err.exit_code()
+                }
+            }
+        }
         Action::NixCommand {
             cmd_name,
             argv: nix_argv,
@@ -299,8 +432,24 @@ fn run_nix_direct(cmd_name: &str, nix_argv: &[OsString], stderr: &mut dyn Write)
     };
     let paths = NixiPaths::new(cfg.nixi_home.clone());
 
+    let dev_guard = inspect_nix_develop_args(cmd_name, nix_argv);
+    let mut base_env: Vec<(OsString, OsString)> = std::env::vars_os().collect();
+    if dev_guard.is_nix_develop {
+        if dev_guard.clean_dev_env {
+            scrub_outer_dev_env(&mut base_env);
+        } else if !dev_guard.quiet && is_in_nix_shell(&base_env) {
+            let _ = writeln_pipe_safe(stderr, NESTED_SHELL_WARNING);
+        }
+    }
+    let guarded_argv = if dev_guard.is_nix_develop {
+        dev_guard.filtered_argv.as_slice()
+    } else {
+        nix_argv
+    };
+
     // Fast nested-invocation short-circuit before bootstrap or env collection (<1ms).
-    if let Some(err) = try_nested_short_circuit(&paths, cmd_name, nix_argv) {
+    if let Some(err) = try_nested_short_circuit_with_env(&paths, cmd_name, guarded_argv, &base_env)
+    {
         let _ = writeln_pipe_safe(stderr, &err.format_for_stderr(cfg.debug));
         return err.exit_code();
     }
@@ -314,15 +463,17 @@ fn run_nix_direct(cmd_name: &str, nix_argv: &[OsString], stderr: &mut dyn Write)
     }
 
     // Drop-in default `--bundler` injection for `nix bundle` (preserving explicit `--bundler`).
-    let injected_bundle_argv = inject_default_bundler_arg(cmd_name, nix_argv, &paths.bundler_dir());
-    let effective_argv = injected_bundle_argv.as_deref().unwrap_or(nix_argv);
+    let injected_bundle_argv =
+        inject_default_bundler_arg(cmd_name, guarded_argv, &paths.bundler_dir());
+    let effective_argv = injected_bundle_argv.as_deref().unwrap_or(guarded_argv);
 
-    match exec_nix_command(
+    match exec_nix_command_with_env(
         &cfg,
         &paths,
         payload::BUILD_ID,
         cmd_name,
         effective_argv,
+        &base_env,
         &mut diag,
     ) {
         Ok(code) => code,

@@ -9,7 +9,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.5.1"
+version = "0.5.2"
 edition = "2024"
 rust-version = "1.100"
 license = "MIT OR Apache-2.0"
@@ -33,6 +33,8 @@ rustls-pki-types = "1"
 # Dev-only dependencies
 tempfile = "3"
 rcgen = { version = "0.13", default-features = false, features = ["ring", "pem"] }
+criterion = { version = "0.8", default-features = false }
+proptest = { version = "1", default-features = false, features = ["std"] }
 
 [workspace.lints.rust]
 unsafe_code = "deny"
@@ -46,6 +48,32 @@ expect_used = "deny"
 [profile.dev.package."*"]
 debug = false
 
+# Optimize CPU-bound crypto and compression dependencies in dev/test builds
+# while keeping workspace crates unoptimized for fast incremental rebuilds.
+[profile.dev.package.sha2]
+opt-level = 2
+
+[profile.dev.package.ring]
+opt-level = 2
+
+[profile.dev.package.flate2]
+opt-level = 2
+
+[profile.dev.package.miniz_oxide]
+opt-level = 2
+
+[profile.dev.package.ruzstd]
+opt-level = 2
+
+[profile.dev.package.lzma-rust2]
+opt-level = 2
+
+[profile.dev.package.crc32fast]
+opt-level = 2
+
+[profile.dev.package.simd-adler32]
+opt-level = 2
+
 [profile.release]
 opt-level = 2
 lto = false
@@ -58,3 +86,10 @@ opt-level = 1
 
 [profile.release.package.rustls-webpki]
 opt-level = 1
+
+# Distribution release profile used by `.github/workflows/release.yml` for
+# smaller, better-inlined static release binaries without slowing local `--release`.
+[profile.release-dist]
+inherits = "release"
+lto = "thin"
+codegen-units = 1

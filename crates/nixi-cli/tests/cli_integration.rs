@@ -643,7 +643,8 @@ fn init_rejects_relative_xdg_bin_home_and_supports_force_replace() {
 fn doctor_json_and_tmp_noexec_diagnostics() {
     let dir = tempfile::tempdir().unwrap();
     let nixi_home = dir.path().join("nixi-home");
-    fs::create_dir_all(&nixi_home).unwrap();
+    fs::create_dir_all(nixi_home.join("store")).unwrap();
+    fs::write(nixi_home.join("store/sample-entry"), vec![b'x'; 2048]).unwrap();
 
     // 1. Plain-text doctor surfaces /tmp noexec status.
     let text_out = Command::new(NIXI_BIN)
@@ -668,10 +669,17 @@ fn doctor_json_and_tmp_noexec_diagnostics() {
     assert!(json_stdout.trim_end().ends_with('}'));
     for key in [
         "\"version\":",
+        "\"nix_version\":",
         "\"embedded_nix_version\":",
+        "\"nixi_home\":",
+        "\"store_bytes\": 2048",
+        "\"disk_free_bytes\":",
         "\"tmp_noexec\":",
         "\"engines\":",
+        "\"tiers\":",
         "\"active_backend\":",
+        "\"shims_clean\":",
+        "\"cache_reachable\":",
         "\"network\":",
         "\"exit_code\":",
     ] {
@@ -686,4 +694,376 @@ fn doctor_json_and_tmp_noexec_diagnostics() {
         .output()
         .unwrap();
     assert_eq!(bad_flag.status.code(), Some(exit_code::USAGE as i32));
+}
+
+#[test]
+fn nested_nix_develop_warns_and_clean_dev_env_scrubs_outer_vars() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    let nixi_home = dir.path().join("nixi-home");
+    fs::create_dir_all(&home).unwrap();
+
+    // First invocation bootstraps nixi_home with the test stub.
+    let init = Command::new(NIXI_BIN)
+        .args(["nix", "--version"])
+        .env("HOME", &home)
+        .env("NIXI_HOME", &nixi_home)
+        .env_remove("NIXI_ENGINE")
+        .output()
+        .unwrap();
+    assert_eq!(init.status.code(), Some(0));
+
+    // Replace runtime/current/bin/nix with a probe script that prints argv and target env vars.
+    let nix_bin = nixi_home.join("runtime/current/bin/nix");
+    fs::write(
+        &nix_bin,
+        "#!/bin/sh\necho \"ARGV:$*\"\necho \"RF=${RUSTFLAGS:-}\"\necho \"CT=${CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS:-}\"\necho \"CP=${CARGO_PROFILE_RELEASE_LTO:-}\"\necho \"CC=${CC:-}\"\necho \"KEEP=${NIXI_TEST_KEEP:-}\"\n",
+    )
+    .unwrap();
+    fs::set_permissions(&nix_bin, fs::Permissions::from_mode(0o755)).unwrap();
+
+    // 1. Entering `nix develop` with IN_NIX_SHELL=impure emits warning and inherits outer vars.
+    let warn_out = Command::new(NIXI_BIN)
+        .args(["nix", "develop", ".#formal"])
+        .env("HOME", &home)
+        .env("NIXI_HOME", &nixi_home)
+        .env("IN_NIX_SHELL", "impure")
+        .env("RUSTFLAGS", "-C opt-level=3")
+        .env(
+            "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS",
+            "-C link-arg=-fuse-ld=mold",
+        )
+        .env("CARGO_PROFILE_RELEASE_LTO", "true")
+        .env("CC", "clang")
+        .env("NIXI_TEST_KEEP", "preserved")
+        .env_remove("NIXI_ENGINE")
+        .output()
+        .unwrap();
+    assert_eq!(warn_out.status.code(), Some(0));
+    let warn_stderr = String::from_utf8_lossy(&warn_out.stderr);
+    assert!(
+        warn_stderr.contains("IN_NIX_SHELL") && warn_stderr.contains("--clean-dev-env"),
+        "expected nested devShell warning on stderr, got: {warn_stderr}"
+    );
+    let warn_stdout = String::from_utf8_lossy(&warn_out.stdout);
+    assert!(warn_stdout.contains("RF=-C opt-level=3"));
+    assert!(warn_stdout.contains("CT=-C link-arg=-fuse-ld=mold"));
+
+    // 2. With --clean-dev-env, warning is suppressed, flag is stripped, and outer vars are scrubbed.
+    let clean_out = Command::new(NIXI_BIN)
+        .args(["nix", "develop", "--clean-dev-env", ".#formal"])
+        .env("HOME", &home)
+        .env("NIXI_HOME", &nixi_home)
+        .env("IN_NIX_SHELL", "impure")
+        .env("RUSTFLAGS", "-C opt-level=3")
+        .env(
+            "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS",
+            "-C link-arg=-fuse-ld=mold",
+        )
+        .env("CARGO_PROFILE_RELEASE_LTO", "true")
+        .env("CC", "clang")
+        .env("NIXI_TEST_KEEP", "preserved")
+        .env_remove("NIXI_ENGINE")
+        .output()
+        .unwrap();
+    assert_eq!(clean_out.status.code(), Some(0));
+    let clean_stderr = String::from_utf8_lossy(&clean_out.stderr);
+    assert!(
+        !clean_stderr.contains("IN_NIX_SHELL"),
+        "unexpected warning with --clean-dev-env: {clean_stderr}"
+    );
+    let clean_stdout = String::from_utf8_lossy(&clean_out.stdout);
+    assert!(
+        clean_stdout.contains("ARGV:develop .#formal\n"),
+        "expected --clean-dev-env stripped from argv: {clean_stdout}"
+    );
+    assert!(clean_stdout.contains("RF=\n"), "stdout: {clean_stdout}");
+    assert!(clean_stdout.contains("CT=\n"), "stdout: {clean_stdout}");
+    assert!(clean_stdout.contains("CP=\n"), "stdout: {clean_stdout}");
+    assert!(clean_stdout.contains("CC=\n"), "stdout: {clean_stdout}");
+    assert!(
+        clean_stdout.contains("KEEP=preserved\n"),
+        "stdout: {clean_stdout}"
+    );
+
+    // 3. With -Q, warning is suppressed even without --clean-dev-env.
+    let quiet_out = Command::new(NIXI_BIN)
+        .args(["nix", "develop", "-Q", ".#formal"])
+        .env("HOME", &home)
+        .env("NIXI_HOME", &nixi_home)
+        .env("IN_NIX_SHELL", "impure")
+        .env_remove("NIXI_ENGINE")
+        .output()
+        .unwrap();
+    assert_eq!(quiet_out.status.code(), Some(0));
+    assert!(
+        !String::from_utf8_lossy(&quiet_out.stderr).contains("IN_NIX_SHELL"),
+        "unexpected warning with -Q"
+    );
+}
+
+#[test]
+fn dev_exec_caches_print_dev_env_invalidates_on_stale_store_or_lock_and_guards_nested_shell() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    let nixi_home = dir.path().join("nixi-home");
+    let cache_home = dir.path().join("xdg-cache");
+    let project = dir.path().join("repo");
+    let counter_file = dir.path().join("eval-count");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&cache_home).unwrap();
+    fs::create_dir_all(&project).unwrap();
+    fs::write(project.join("flake.nix"), "{ outputs = _: {}; }\n").unwrap();
+    fs::write(project.join("flake.lock"), "{\"version\": 7}\n").unwrap();
+
+    // Bootstrap nixi_home first.
+    let init = Command::new(NIXI_BIN)
+        .args(["nix", "--version"])
+        .env("HOME", &home)
+        .env("NIXI_HOME", &nixi_home)
+        .env_remove("NIXI_ENGINE")
+        .output()
+        .unwrap();
+    assert_eq!(init.status.code(), Some(0));
+
+    // Populate a fake store package under $NIXI_HOME/store so /nix/store/.../bin exists inside namespace.
+    let tool_bin = nixi_home.join("store/aaa111-mocktool/bin");
+    fs::create_dir_all(&tool_bin).unwrap();
+    fs::write(tool_bin.join("mocktool"), "#!/bin/sh\necho mocktool-ok\n").unwrap();
+    fs::set_permissions(tool_bin.join("mocktool"), fs::Permissions::from_mode(0o755)).unwrap();
+
+    // Replace runtime/current/bin/nix with a stub that increments counter_file on `print-dev-env`.
+    let nix_bin = nixi_home.join("runtime/current/bin/nix");
+    let stub = format!(
+        "#!/bin/sh\nif [ \"$1\" = \"print-dev-env\" ]; then\n  c=0\n  [ -f \"{cnt}\" ] && c=$(cat \"{cnt}\")\n  echo $((c + 1)) > \"{cnt}\"\n  echo \"export DEV_EXEC_TEST_VAR='from-dev-env'\"\n  echo \"export PATH='/nix/store/aaa111-mocktool/bin:$PATH'\"\n  exit 0\nfi\necho \"unexpected:$*\" >&2\nexit 1\n",
+        cnt = counter_file.display()
+    );
+    fs::write(&nix_bin, stub).unwrap();
+    fs::set_permissions(&nix_bin, fs::Permissions::from_mode(0o755)).unwrap();
+
+    // 1. Cold run: cache miss -> runs print-dev-env (count=1) and executes command in dev env.
+    let out1 = Command::new(NIXI_BIN)
+        .args([
+            "dev-exec",
+            ".#formal",
+            "--",
+            "sh",
+            "-c",
+            "echo $DEV_EXEC_TEST_VAR:$(mocktool)",
+        ])
+        .current_dir(&project)
+        .env("HOME", &home)
+        .env("NIXI_HOME", &nixi_home)
+        .env("XDG_CACHE_HOME", &cache_home)
+        .env_remove("IN_NIX_SHELL")
+        .env_remove("NIXI_ENGINE")
+        .output()
+        .unwrap();
+    assert_eq!(
+        out1.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&out1.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&out1.stdout).trim(),
+        "from-dev-env:mocktool-ok"
+    );
+    assert_eq!(fs::read_to_string(&counter_file).unwrap().trim(), "1");
+
+    // 2. Warm run: cache hit -> does NOT re-invoke print-dev-env (count stays 1).
+    let out2 = Command::new(NIXI_BIN)
+        .args([
+            "dev-exec",
+            ".#formal",
+            "--",
+            "sh",
+            "-c",
+            "echo $DEV_EXEC_TEST_VAR",
+        ])
+        .current_dir(&project)
+        .env("HOME", &home)
+        .env("NIXI_HOME", &nixi_home)
+        .env("XDG_CACHE_HOME", &cache_home)
+        .env_remove("IN_NIX_SHELL")
+        .env_remove("NIXI_ENGINE")
+        .output()
+        .unwrap();
+    assert_eq!(out2.status.code(), Some(0));
+    assert_eq!(String::from_utf8_lossy(&out2.stdout).trim(), "from-dev-env");
+    assert_eq!(fs::read_to_string(&counter_file).unwrap().trim(), "1");
+
+    // 3. --refresh forces re-evaluation (count=2).
+    let out3 = Command::new(NIXI_BIN)
+        .args(["dev-exec", "--refresh", ".#formal", "--", "true"])
+        .current_dir(&project)
+        .env("HOME", &home)
+        .env("NIXI_HOME", &nixi_home)
+        .env("XDG_CACHE_HOME", &cache_home)
+        .env_remove("IN_NIX_SHELL")
+        .env_remove("NIXI_ENGINE")
+        .output()
+        .unwrap();
+    assert_eq!(out3.status.code(), Some(0));
+    assert_eq!(fs::read_to_string(&counter_file).unwrap().trim(), "2");
+
+    // 4. Stale /nix/store path invalidates cache (count=3).
+    fs::remove_dir_all(nixi_home.join("store/aaa111-mocktool")).unwrap();
+    let out4 = Command::new(NIXI_BIN)
+        .args(["dev-exec", ".#formal", "--", "true"])
+        .current_dir(&project)
+        .env("HOME", &home)
+        .env("NIXI_HOME", &nixi_home)
+        .env("XDG_CACHE_HOME", &cache_home)
+        .env_remove("IN_NIX_SHELL")
+        .env_remove("NIXI_ENGINE")
+        .output()
+        .unwrap();
+    assert_eq!(out4.status.code(), Some(0));
+    assert_eq!(fs::read_to_string(&counter_file).unwrap().trim(), "3");
+
+    // Recreate store dir so subsequent run can hit cache again if key matched.
+    fs::create_dir_all(&tool_bin).unwrap();
+
+    // 5. Changing flake.lock changes cache key -> re-evaluates (count=4).
+    fs::write(project.join("flake.lock"), "{\"version\": 8}\n").unwrap();
+    let out5 = Command::new(NIXI_BIN)
+        .args([
+            "dev-exec",
+            "--clean-dev-env",
+            ".#formal",
+            "--",
+            "sh",
+            "-c",
+            "echo RF=${RUSTFLAGS:-}",
+        ])
+        .current_dir(&project)
+        .env("HOME", &home)
+        .env("NIXI_HOME", &nixi_home)
+        .env("XDG_CACHE_HOME", &cache_home)
+        .env("IN_NIX_SHELL", "impure")
+        .env("RUSTFLAGS", "-C link-arg=-fuse-ld=mold")
+        .env_remove("NIXI_ENGINE")
+        .output()
+        .unwrap();
+    assert_eq!(out5.status.code(), Some(0));
+    assert_eq!(String::from_utf8_lossy(&out5.stdout).trim(), "RF=");
+    assert!(
+        !String::from_utf8_lossy(&out5.stderr).contains("IN_NIX_SHELL"),
+        "expected no warning with --clean-dev-env"
+    );
+    assert_eq!(fs::read_to_string(&counter_file).unwrap().trim(), "4");
+}
+
+#[test]
+fn gc_pins_flake_roots_sweeps_stale_origins_and_reports_dry_run_and_freed_bytes() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    let nixi_home = dir.path().join("nixi-home");
+    let project = dir.path().join("project");
+    let log_file = dir.path().join("nix-calls.log");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&project).unwrap();
+    fs::write(project.join("flake.nix"), "{ outputs = _: {}; }\n").unwrap();
+
+    // Bootstrap nixi_home.
+    let init = Command::new(NIXI_BIN)
+        .args(["nix", "--version"])
+        .env("HOME", &home)
+        .env("NIXI_HOME", &nixi_home)
+        .env_remove("NIXI_ENGINE")
+        .output()
+        .unwrap();
+    assert_eq!(init.status.code(), Some(0));
+
+    // Seed a fake garbage store entry and a stale GC root for a deleted repo.
+    let garbage = nixi_home.join("store/zzz999-garbage");
+    fs::create_dir_all(&garbage).unwrap();
+    fs::write(garbage.join("blob.bin"), vec![b'g'; 4096]).unwrap();
+
+    let gcroots = nixi_home.join("gcroots");
+    fs::create_dir_all(&gcroots).unwrap();
+    fs::write(
+        gcroots.join("deadbeef0000-default.origin"),
+        format!("{}\n", dir.path().join("deleted-repo").display()),
+    )
+    .unwrap();
+    symlink("/nix/store/stale", gcroots.join("deadbeef0000-default")).unwrap();
+
+    // Replace runtime/current/bin/nix with a stub handling `develop --profile` and `store gc`.
+    let nix_bin = nixi_home.join("runtime/current/bin/nix");
+    let stub = format!(
+        "#!/bin/sh\necho \"$*\" >> \"{log}\"\nif [ \"$1\" = \"develop\" ]; then\n  exit 0\nfi\nif [ \"$1\" = \"store\" ] && [ \"$2\" = \"gc\" ]; then\n  if [ \"$3\" = \"--dry-run\" ]; then\n    echo \"/nix/store/zzz999-garbage\"\n    exit 0\n  fi\n  rm -rf /nix/store/zzz999-garbage\n  exit 0\nfi\nexit 1\n",
+        log = log_file.display()
+    );
+    fs::write(&nix_bin, stub).unwrap();
+    fs::set_permissions(&nix_bin, fs::Permissions::from_mode(0o755)).unwrap();
+
+    // 1. Dry-run reports reclaimable bytes without mutating store or stale roots.
+    let dry = Command::new(NIXI_BIN)
+        .args(["gc", "--dry-run"])
+        .current_dir(&project)
+        .env("HOME", &home)
+        .env("NIXI_HOME", &nixi_home)
+        .env_remove("NIXI_ENGINE")
+        .output()
+        .unwrap();
+    assert_eq!(
+        dry.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&dry.stderr)
+    );
+    let dry_stdout = String::from_utf8_lossy(&dry.stdout);
+    assert!(dry_stdout.contains("4096 bytes"), "stdout: {dry_stdout}");
+    assert!(dry_stdout.contains(".#default"), "stdout: {dry_stdout}");
+    assert!(
+        dry_stdout.contains("deadbeef0000-default"),
+        "stdout: {dry_stdout}"
+    );
+    assert!(garbage.exists(), "dry-run must not delete store entries");
+    assert!(
+        gcroots.join("deadbeef0000-default.origin").exists(),
+        "dry-run must not delete stale gcroots"
+    );
+
+    // 2. Live GC cleans stale root, pins `.#default` automatically, runs `nix store gc`, and reports 4096 bytes freed.
+    let live = Command::new(NIXI_BIN)
+        .arg("gc")
+        .current_dir(&project)
+        .env("HOME", &home)
+        .env("NIXI_HOME", &nixi_home)
+        .env_remove("NIXI_ENGINE")
+        .output()
+        .unwrap();
+    assert_eq!(
+        live.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&live.stderr)
+    );
+    let live_stdout = String::from_utf8_lossy(&live.stdout);
+    assert!(live_stdout.contains("freed"), "stdout: {live_stdout}");
+    assert!(live_stdout.contains("4096 bytes"), "stdout: {live_stdout}");
+    assert!(
+        live_stdout.contains("free on disk"),
+        "stdout: {live_stdout}"
+    );
+    assert!(!garbage.exists(), "live GC should have removed garbage");
+    assert!(!gcroots.join("deadbeef0000-default.origin").exists());
+    let calls = fs::read_to_string(&log_file).unwrap();
+    assert!(
+        calls.contains("develop .#default --profile"),
+        "expected default flake root pinning in log:\n{calls}"
+    );
+    assert!(
+        calls.contains("store gc\n"),
+        "expected store gc in log:\n{calls}"
+    );
 }

@@ -17,7 +17,7 @@ use nixi_engines::linux_bwrap::probe_bwrap;
 use nixi_engines::linux_ns::probe_namespace;
 use nixi_engines::linux_proot::{ProotProbeResult, probe_proot};
 use nixi_engines::linux_rewrite::probe_rewrite;
-use nixi_platform::fs::{disk_free_bytes, is_noexec};
+use nixi_platform::fs::{dir_size_bytes, disk_free_bytes, is_noexec};
 use nixi_platform::locks::is_lock_held;
 use nixi_platform::network::{
     DOCTOR_HTTP_TIMEOUT, HttpsProbeOutcome, ProxyEnv, probe_https_head, resolve_ca_bundle,
@@ -40,6 +40,7 @@ struct DoctorReport {
     nixi_home: String,
     nixi_home_explicit: bool,
     bootstrapped: bool,
+    store_bytes: u64,
     disk_free_bytes: Option<u64>,
     nixi_home_noexec: Option<bool>,
     tmp_noexec: Option<bool>,
@@ -125,6 +126,7 @@ pub fn run_doctor_with_url_and_format(
 /// Executes all local environment, engine ladder, profile drift, and strict-TLS cache probes once.
 fn collect_doctor_report(cfg: &EnvConfig, paths: &NixiPaths, probe_url: &str) -> DoctorReport {
     let bootstrapped = is_bootstrapped(paths, payload::BUILD_ID);
+    let store_bytes = dir_size_bytes(&paths.store_dir());
     let disk_free = disk_free_bytes(paths.root()).ok();
     let nixi_home_noexec = is_noexec(paths.root()).ok();
     let tmp_noexec = is_noexec(Path::new("/tmp")).ok();
@@ -289,6 +291,7 @@ fn collect_doctor_report(cfg: &EnvConfig, paths: &NixiPaths, probe_url: &str) ->
         nixi_home: paths.root().display().to_string(),
         nixi_home_explicit: cfg.nixi_home_explicit,
         bootstrapped,
+        store_bytes,
         disk_free_bytes: disk_free,
         nixi_home_noexec,
         tmp_noexec,
@@ -505,12 +508,18 @@ fn format_doctor_json(r: &DoctorReport) -> String {
     let _ = writeln!(s, "  \"version\": {},", json_str(r.version));
     let _ = writeln!(
         s,
+        "  \"nix_version\": {},",
+        json_str(r.embedded_nix_version)
+    );
+    let _ = writeln!(
+        s,
         "  \"embedded_nix_version\": {},",
         json_str(r.embedded_nix_version)
     );
     let _ = writeln!(s, "  \"nixi_home\": {},", json_str(&r.nixi_home));
     let _ = writeln!(s, "  \"nixi_home_explicit\": {},", r.nixi_home_explicit);
     let _ = writeln!(s, "  \"bootstrapped\": {},", r.bootstrapped);
+    let _ = writeln!(s, "  \"store_bytes\": {},", r.store_bytes);
     let _ = writeln!(
         s,
         "  \"disk_free_bytes\": {},",
@@ -565,8 +574,40 @@ fn format_doctor_json(r: &DoctorReport) -> String {
         json_str(&r.proot_detail)
     );
     let _ = writeln!(s, "  }},");
+    let _ = writeln!(s, "  \"tiers\": [");
+    let _ = writeln!(
+        s,
+        "    {{ \"tier\": 1, \"name\": \"namespace\", \"available\": {}, \"detail\": {} }},",
+        r.ns_available,
+        json_str(&r.ns_detail)
+    );
+    let _ = writeln!(
+        s,
+        "    {{ \"tier\": 2, \"name\": \"bwrap\", \"available\": {}, \"detail\": {} }},",
+        r.bwrap_available,
+        json_str(&r.bwrap_detail)
+    );
+    let _ = writeln!(
+        s,
+        "    {{ \"tier\": 3, \"name\": \"rewrite\", \"available\": {}, \"detail\": {} }},",
+        r.rewrite_available,
+        json_str(&r.rewrite_detail)
+    );
+    let _ = writeln!(
+        s,
+        "    {{ \"tier\": 4, \"name\": \"proot\", \"available\": {}, \"detail\": {} }}",
+        r.proot_available,
+        json_str(&r.proot_detail)
+    );
+    let _ = writeln!(s, "  ],");
     let _ = writeln!(s, "  \"active_backend\": {},", json_str(r.active_backend));
     let _ = writeln!(s, "  \"tip\": {},", json_opt_str(r.tip));
+
+    let shims_clean = r
+        .profile_drift
+        .as_ref()
+        .map(|d| d.is_clean() && d.user_collisions.is_empty());
+    let _ = writeln!(s, "  \"shims_clean\": {},", json_opt_bool(shims_clean));
 
     if let Some(drift) = &r.profile_drift {
         let _ = writeln!(
@@ -580,6 +621,9 @@ fn format_doctor_json(r: &DoctorReport) -> String {
     } else {
         let _ = writeln!(s, "  \"profile_shims\": null,");
     }
+
+    let cache_reachable = r.cache_probe_status == "reachable";
+    let _ = writeln!(s, "  \"cache_reachable\": {},", cache_reachable);
 
     let _ = writeln!(s, "  \"network\": {{");
     let _ = writeln!(
@@ -703,6 +747,7 @@ mod tests {
             nixi_home: "/home/alice/.nixi".to_string(),
             nixi_home_explicit: false,
             bootstrapped: true,
+            store_bytes: 8192,
             disk_free_bytes: Some(42),
             nixi_home_noexec: Some(false),
             tmp_noexec: Some(true),
@@ -738,6 +783,14 @@ mod tests {
             exit_code: exit_code::OK,
         };
         let rendered = format_doctor_json(&report);
+        assert!(rendered.contains("\"nix_version\": \"2.36.0\""));
+        assert!(rendered.contains("\"store_bytes\": 8192"));
+        assert!(rendered.contains("\"disk_free_bytes\": 42"));
+        assert!(rendered.contains("\"tiers\": ["));
+        assert!(rendered.contains("\"tier\": 1, \"name\": \"namespace\", \"available\": true"));
+        assert!(rendered.contains("\"tier\": 4, \"name\": \"proot\", \"available\": true"));
+        assert!(rendered.contains("\"shims_clean\": null"));
+        assert!(rendered.contains("\"cache_reachable\": true"));
         assert!(rendered.contains("\"tmp_noexec\": true"));
         assert!(rendered.contains("\"active_backend\": \"namespace (Tier 1)\""));
         assert!(rendered.contains("\"http_status\": 200"));

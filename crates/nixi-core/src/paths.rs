@@ -165,6 +165,12 @@ impl NixiPaths {
         self.locks_dir().join("profile-sync.lock")
     }
 
+    /// Returns `$NIXI_HOME/gcroots` (indirect flake GC roots managed by `nixi gc`).
+    #[must_use]
+    pub fn gcroots_dir(&self) -> PathBuf {
+        self.root.join("gcroots")
+    }
+
     /// Returns `$NIXI_HOME/state`.
     #[must_use]
     pub fn state_dir(&self) -> PathBuf {

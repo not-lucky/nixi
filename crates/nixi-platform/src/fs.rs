@@ -1,5 +1,6 @@
 //! Atomic filesystem operations, symlink-preserving writes, and Linux filesystem probes.
 
+use std::collections::HashSet;
 use std::ffi::CString;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
@@ -149,6 +150,48 @@ pub fn disk_free_bytes(path: &Path) -> io::Result<u64> {
     let existing = nearest_existing_ancestor(path)?;
     let st = sys::statvfs_path(&existing)?;
     Ok((st.f_bavail as u64).saturating_mul(st.f_frsize as u64))
+}
+
+/// Recursively computes the total logical byte size of files under `path` without following
+/// symlinks, deduplicating hardlinked inodes (`(st_dev, st_ino)`).
+///
+/// Returns `0` if `path` does not exist or cannot be read.
+#[must_use]
+pub fn dir_size_bytes(path: &Path) -> u64 {
+    let Ok(root_meta) = fs::symlink_metadata(path) else {
+        return 0;
+    };
+    if !root_meta.file_type().is_dir() {
+        return if root_meta.file_type().is_file() {
+            root_meta.len()
+        } else {
+            0
+        };
+    }
+
+    let mut total: u64 = 0;
+    let mut seen_inodes: HashSet<(u64, u64)> = HashSet::new();
+    let mut stack = vec![path.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let Ok(meta) = entry.metadata() else {
+                continue;
+            };
+            let ft = meta.file_type();
+            if ft.is_dir() {
+                stack.push(entry.path());
+            } else if ft.is_file() {
+                if meta.nlink() > 1 && !seen_inodes.insert((meta.dev(), meta.ino())) {
+                    continue;
+                }
+                total = total.saturating_add(meta.len());
+            }
+        }
+    }
+    total
 }
 
 /// Walks upward from `path` until an existing ancestor directory is found.
@@ -356,5 +399,25 @@ mod tests {
         if (fs::symlink_metadata(&unsafe_dir).unwrap().mode() & 0o022) != 0 {
             assert!(verify_sticky_tmp_dir(&unsafe_dir).is_err());
         }
+    }
+
+    #[test]
+    fn dir_size_bytes_sums_nested_files_and_deduplicates_hardlinks() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sub = tmp.path().join("sub");
+        fs::create_dir(&sub).unwrap();
+        let f1 = sub.join("a.bin");
+        fs::write(&f1, vec![0u8; 1024]).unwrap();
+        let f2 = sub.join("b.bin");
+        fs::write(&f2, vec![1u8; 512]).unwrap();
+        // Hardlink to f1 must not be double-counted.
+        let hard = tmp.path().join("a-hard.bin");
+        fs::hard_link(&f1, &hard).unwrap();
+        // Symlink to f2 must not be followed.
+        let sym = tmp.path().join("b-sym.bin");
+        symlink(&f2, &sym).unwrap();
+
+        assert_eq!(dir_size_bytes(tmp.path()), 1536);
+        assert_eq!(dir_size_bytes(&tmp.path().join("missing")), 0);
     }
 }

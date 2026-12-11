@@ -91,9 +91,9 @@ jobs:
           NIXI_EMBEDDED_NIX_VERSION: "2.36.0"
         run: |
           export "${{ matrix.cc_env }}=${{ matrix.cc_bin }}"
-          cargo build --release --target "${{ matrix.target }}" --locked
+          cargo build --profile release-dist --target "${{ matrix.target }}" --locked
           mkdir -p dist
-          cp "target/${{ matrix.target }}/release/nixi" "dist/nixi-${{ matrix.arch }}-linux"
+          cp "target/${{ matrix.target }}/release-dist/nixi" "dist/nixi-${{ matrix.arch }}-linux"
           chmod 0755 "dist/nixi-${{ matrix.arch }}-linux"
           file "dist/nixi-${{ matrix.arch }}-linux"
 

@@ -10,94 +10,87 @@ use crate::exit_code;
 /// Normal user-facing rendering prints only `message` and an optional actionable `tip`.
 /// Internal diagnostic details (`detail`) are surfaced only at [`DebugLevel::Trace`].
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct NixiError {
-    code: u8,
+struct NixiErrorInner {
     message: String,
     tip: Option<String>,
     detail: Option<String>,
+    code: u8,
 }
 
+/// Boxed to keep `size_of::<NixiError>() == 8` so every `Result<T>` stays compact on the stack.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NixiError(Box<NixiErrorInner>);
+
 impl NixiError {
+    fn new(code: u8, message: String) -> Self {
+        Self(Box::new(NixiErrorInner {
+            message,
+            tip: None,
+            detail: None,
+            code,
+        }))
+    }
+
     /// Creates a general operational error (exit code `1`).
     #[must_use]
     pub fn general(message: impl Into<String>) -> Self {
-        Self {
-            code: exit_code::GENERAL,
-            message: message.into(),
-            tip: None,
-            detail: None,
-        }
+        Self::new(exit_code::GENERAL, message.into())
     }
 
     /// Creates an invalid CLI usage or environment variable error (exit code `2`).
     #[must_use]
     pub fn usage(message: impl Into<String>) -> Self {
-        Self {
-            code: exit_code::USAGE,
-            message: message.into(),
-            tip: None,
-            detail: None,
-        }
+        Self::new(exit_code::USAGE, message.into())
     }
 
     /// Creates an engine unavailability error (exit code `3`).
     #[must_use]
     pub fn engine_unavailable(message: impl Into<String>) -> Self {
-        Self {
-            code: exit_code::ENGINE_UNAVAILABLE,
-            message: message.into(),
-            tip: None,
-            detail: None,
-        }
+        Self::new(exit_code::ENGINE_UNAVAILABLE, message.into())
     }
 
     /// Creates a cryptographic, TLS, or security invariant error (exit code `4`).
     #[must_use]
     pub fn security(message: impl Into<String>) -> Self {
-        Self {
-            code: exit_code::SECURITY,
-            message: message.into(),
-            tip: None,
-            detail: None,
-        }
+        Self::new(exit_code::SECURITY, message.into())
     }
 
     /// Attaches one actionable remediation tip for the user.
     #[must_use]
     pub fn with_tip(mut self, tip: impl Into<String>) -> Self {
-        self.tip = Some(tip.into());
+        self.0.tip = Some(tip.into());
         self
     }
 
     /// Attaches an internal diagnostic cause shown only when `NIXI_DEBUG=2`.
     #[must_use]
     pub fn with_detail(mut self, detail: impl Into<String>) -> Self {
-        self.detail = Some(detail.into());
+        self.0.detail = Some(detail.into());
         self
     }
 
     /// Returns the `nixi` exit code associated with this error.
     #[must_use]
-    pub const fn exit_code(&self) -> u8 {
-        self.code
+    pub fn exit_code(&self) -> u8 {
+        self.0.code
     }
 
     /// Returns the plain-English user message.
     #[must_use]
     pub fn message(&self) -> &str {
-        &self.message
+        &self.0.message
     }
 
     /// Formats the error for `stderr` respecting `debug_level`.
     #[must_use]
     pub fn format_for_stderr(&self, debug_level: DebugLevel) -> String {
-        let mut out = format!("nixi: error: {}", self.message);
-        if let Some(tip) = &self.tip {
+        let mut out = format!("nixi: error: {}", self.0.message);
+        if let Some(tip) = &self.0.tip {
             out.push_str("\nnixi: tip: ");
             out.push_str(tip);
         }
         if debug_level == DebugLevel::Trace
-            && let Some(detail) = &self.detail
+            && let Some(detail) = &self.0.detail
         {
             out.push_str("\nnixi: debug: ");
             out.push_str(detail);
@@ -108,7 +101,7 @@ impl NixiError {
 
 impl fmt::Display for NixiError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.message)
+        f.write_str(&self.0.message)
     }
 }
 
@@ -134,5 +127,25 @@ mod tests {
 
         let trace = err.format_for_stderr(DebugLevel::Trace);
         assert!(trace.contains("/internal/path"));
+    }
+
+    #[test]
+    fn nixi_error_is_pointer_sized_and_maps_exit_codes() {
+        assert_eq!(
+            std::mem::size_of::<NixiError>(),
+            std::mem::size_of::<usize>()
+        );
+        assert_eq!(
+            std::mem::size_of::<Result<u64>>(),
+            2 * std::mem::size_of::<usize>()
+        );
+        assert_eq!(NixiError::general("g").exit_code(), exit_code::GENERAL);
+        assert_eq!(NixiError::usage("u").exit_code(), exit_code::USAGE);
+        assert_eq!(
+            NixiError::engine_unavailable("e").exit_code(),
+            exit_code::ENGINE_UNAVAILABLE
+        );
+        assert_eq!(NixiError::security("s").exit_code(), exit_code::SECURITY);
+        assert_eq!(NixiError::general("plain").to_string(), "plain");
     }
 }

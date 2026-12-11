@@ -22,6 +22,7 @@ use nixi_core::exit_code;
 use nixi_core::nixbase32::{base64_encode, hex_encode};
 use nixi_core::paths::NixiPaths;
 use nixi_store::profile::sync_profile_shims;
+use nixi_store::self_update::{SelfUpdateOptions, SelfUpdateOutcome, run_self_update};
 use nixi_store::update::{UpdateOptions, UpdateOutcome, current_target_triple, run_atomic_update};
 use rcgen::{CertificateParams, DnType, KeyPair, SanType};
 use ring::rand::SystemRandom;
@@ -607,4 +608,233 @@ fn forced_rewrite_engine_hard_fails_exit_3_on_squatted_slot() {
         "expected exit 3, stderr={}",
         String::from_utf8_lossy(&out.stderr)
     );
+}
+
+#[test]
+fn self_update_checks_verifies_checksum_and_atomically_replaces_binary() {
+    let dir = tempfile::tempdir().unwrap();
+    let exe_path = dir.path().join("nixi");
+    fs::write(&exe_path, b"#!/bin/sh\necho old-version\n").unwrap();
+    fs::set_permissions(&exe_path, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let new_binary = b"#!/bin/sh\necho new-version-0.6.0\n".to_vec();
+    let new_sha256 = hex_encode(&Sha256::digest(&new_binary));
+    let asset_name = format!("nixi-{}-linux", std::env::consts::ARCH);
+
+    // Start a mock HTTPS server with placeholder port replaced once bound.
+    // We serve two release endpoints: `/latest-ok` (matching checksum) and `/latest-bad-sum`.
+    let placeholder_routes = HashMap::new();
+    let probe = MockHttpsServer::start(placeholder_routes);
+    drop(probe);
+
+    // Bind routes using a two-step local TLS server helper via MockHttpsServer:
+    // since MockHttpsServer binds an ephemeral port, serve release JSON with relative-path-matched
+    // URLs? Wait: `https_get_stream` requires full `https://127.0.0.1:<port>/...` URLs.
+    // Let's test `run_self_update` with a dedicated small server that injects its own port.
+    let srv_dir = tempfile::tempdir().unwrap();
+    let mut params = CertificateParams::default();
+    params
+        .distinguished_name
+        .push(DnType::CommonName, "127.0.0.1");
+    params.subject_alt_names = vec![SanType::IpAddress("127.0.0.1".parse().unwrap())];
+    let key = KeyPair::generate().unwrap();
+    let cert = params.self_signed(&key).unwrap();
+    let ca_path = srv_dir.path().join("ca.pem");
+    fs::write(&ca_path, cert.pem()).unwrap();
+
+    let cert_der = CertificateDer::from(cert.der().to_vec());
+    let key_der = PrivateKeyDer::from_pem_slice(key.serialize_pem().as_bytes()).unwrap();
+    #[allow(deprecated)]
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let server_cfg = Arc::new(
+        ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(vec![cert_der], key_der)
+            .unwrap(),
+    );
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let base = format!("https://127.0.0.1:{port}");
+
+    let release_ok_json = format!(
+        r#"{{
+            "tag_name": "v0.6.0",
+            "assets": [
+                {{ "name": "{asset_name}", "browser_download_url": "{base}/bin" }},
+                {{ "name": "SHA256SUMS.txt", "browser_download_url": "{base}/sums-ok" }}
+            ]
+        }}"#
+    );
+    let release_bad_sum_json = format!(
+        r#"{{
+            "tag_name": "v0.6.0",
+            "assets": [
+                {{ "name": "{asset_name}", "browser_download_url": "{base}/bin" }},
+                {{ "name": "SHA256SUMS.txt", "browser_download_url": "{base}/sums-bad" }}
+            ]
+        }}"#
+    );
+
+    let mut routes: HashMap<String, Vec<u8>> = HashMap::new();
+    routes.insert("/latest-ok".to_string(), release_ok_json.into_bytes());
+    routes.insert(
+        "/latest-bad-sum".to_string(),
+        release_bad_sum_json.into_bytes(),
+    );
+    routes.insert("/bin".to_string(), new_binary.clone());
+    routes.insert(
+        "/sums-ok".to_string(),
+        format!("{new_sha256}  {asset_name}\n").into_bytes(),
+    );
+    routes.insert(
+        "/sums-bad".to_string(),
+        format!("0000000000000000000000000000000000000000000000000000000000000000  {asset_name}\n")
+            .into_bytes(),
+    );
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_c = Arc::clone(&stop);
+    let routes = Arc::new(routes);
+    let handle = thread::spawn(move || {
+        while !stop_c.load(Ordering::Relaxed) {
+            match listener.accept() {
+                Ok((stream, _)) => {
+                    let _ = stream.set_nonblocking(false);
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                    let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+                    let cfg = Arc::clone(&server_cfg);
+                    let routes = Arc::clone(&routes);
+                    thread::spawn(move || {
+                        let Ok(conn) = rustls::ServerConnection::new(cfg) else {
+                            return;
+                        };
+                        let mut tls = rustls::StreamOwned::new(conn, stream);
+                        let mut buf = [0u8; 4096];
+                        let Ok(n) = tls.read(&mut buf) else {
+                            return;
+                        };
+                        let req = String::from_utf8_lossy(&buf[..n]);
+                        let path = req
+                            .lines()
+                            .next()
+                            .and_then(|l| l.split_whitespace().nth(1))
+                            .unwrap_or("/");
+                        if let Some(body) = routes.get(path) {
+                            let hdr = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                body.len()
+                            );
+                            let _ = tls.write_all(hdr.as_bytes());
+                            let _ = tls.write_all(body);
+                        } else {
+                            let _ = tls.write_all(
+                                b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                            );
+                        }
+                        let _ = tls.flush();
+                    });
+                }
+                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    // 1. Already up to date when current >= latest.
+    let up_to_date = run_self_update(&SelfUpdateOptions {
+        api_url: format!("{base}/latest-ok"),
+        current_version: "0.6.0".to_string(),
+        arch: std::env::consts::ARCH.to_string(),
+        current_exe_path: exe_path.clone(),
+        ca_bundle: Some(ca_path.clone()),
+        check_only: false,
+        timeout_api: Duration::from_secs(5),
+        timeout_download_idle: Duration::from_secs(5),
+    })
+    .unwrap();
+    assert_eq!(
+        up_to_date,
+        SelfUpdateOutcome::AlreadyUpToDate {
+            current_version: "0.6.0".to_string(),
+            latest_version: "0.6.0".to_string(),
+        }
+    );
+
+    // 2. `--check` reports UpdateAvailable without modifying the binary.
+    let check_res = run_self_update(&SelfUpdateOptions {
+        api_url: format!("{base}/latest-ok"),
+        current_version: "0.5.1".to_string(),
+        arch: std::env::consts::ARCH.to_string(),
+        current_exe_path: exe_path.clone(),
+        ca_bundle: Some(ca_path.clone()),
+        check_only: true,
+        timeout_api: Duration::from_secs(5),
+        timeout_download_idle: Duration::from_secs(5),
+    })
+    .unwrap();
+    assert_eq!(
+        check_res,
+        SelfUpdateOutcome::UpdateAvailable {
+            current_version: "0.5.1".to_string(),
+            latest_version: "0.6.0".to_string(),
+            asset_name: asset_name.clone(),
+        }
+    );
+    assert_eq!(
+        fs::read(&exe_path).unwrap(),
+        b"#!/bin/sh\necho old-version\n"
+    );
+
+    // 3. Mismatched SHA256SUMS.txt fails closed with SECURITY exit code and leaves binary intact.
+    let bad_sum = run_self_update(&SelfUpdateOptions {
+        api_url: format!("{base}/latest-bad-sum"),
+        current_version: "0.5.1".to_string(),
+        arch: std::env::consts::ARCH.to_string(),
+        current_exe_path: exe_path.clone(),
+        ca_bundle: Some(ca_path.clone()),
+        check_only: false,
+        timeout_api: Duration::from_secs(5),
+        timeout_download_idle: Duration::from_secs(5),
+    })
+    .unwrap_err();
+    assert_eq!(bad_sum.exit_code(), exit_code::SECURITY);
+    assert_eq!(
+        fs::read(&exe_path).unwrap(),
+        b"#!/bin/sh\necho old-version\n"
+    );
+
+    // 4. Valid checksum downloads, chmods +x, and atomically replaces the binary.
+    let updated = run_self_update(&SelfUpdateOptions {
+        api_url: format!("{base}/latest-ok"),
+        current_version: "0.5.1".to_string(),
+        arch: std::env::consts::ARCH.to_string(),
+        current_exe_path: exe_path.clone(),
+        ca_bundle: Some(ca_path.clone()),
+        check_only: false,
+        timeout_api: Duration::from_secs(5),
+        timeout_download_idle: Duration::from_secs(5),
+    })
+    .unwrap();
+    assert_eq!(
+        updated,
+        SelfUpdateOutcome::Updated {
+            from_version: "0.5.1".to_string(),
+            to_version: "0.6.0".to_string(),
+            verified_checksum: true,
+        }
+    );
+    assert_eq!(fs::read(&exe_path).unwrap(), new_binary);
+    assert_eq!(
+        fs::metadata(&exe_path).unwrap().permissions().mode() & 0o777,
+        0o755
+    );
+
+    stop.store(true, Ordering::Relaxed);
+    let _ = handle.join();
 }

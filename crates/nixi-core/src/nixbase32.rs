@@ -1,7 +1,37 @@
 //! Nix base32 (`nixbase32`), standard base64, hex, and URI query percent-encoding helpers.
 
+use std::borrow::Cow;
+
 /// Nix base32 alphabet (32 chars, omitting `e`, `o`, `u`, `t`).
 const NIX_B32_CHARS: &[u8; 32] = b"0123456789abcdfghijklmnpqrsvwxyz";
+
+const NIX_B32_DECODE: [u8; 256] = {
+    let mut table = [0xffu8; 256];
+    let mut i = 0;
+    while i < 32 {
+        table[NIX_B32_CHARS[i] as usize] = i as u8;
+        i += 1;
+    }
+    table
+};
+
+const B64_DECODE: [u8; 256] = {
+    let mut table = [0xffu8; 256];
+    let mut i = 0u8;
+    while i < 26 {
+        table[(b'A' + i) as usize] = i;
+        table[(b'a' + i) as usize] = i + 26;
+        i += 1;
+    }
+    let mut d = 0u8;
+    while d < 10 {
+        table[(b'0' + d) as usize] = d + 52;
+        d += 1;
+    }
+    table[b'+' as usize] = 62;
+    table[b'/' as usize] = 63;
+    table
+};
 
 /// Encodes `bytes` into Nix's canonical base32 representation (MSB-first over reversed bytes).
 ///
@@ -30,7 +60,10 @@ pub fn decode_nixbase32(input: &str) -> Option<Vec<u8>> {
     let mut out = vec![0u8; out_len];
     let bytes = input.as_bytes();
     for (n, &ch) in bytes.iter().rev().enumerate() {
-        let digit = NIX_B32_CHARS.iter().position(|&c| c == ch)? as u8;
+        let digit = NIX_B32_DECODE[ch as usize];
+        if digit == 0xff {
+            return None;
+        }
         let b = n * 5;
         let i = b / 8;
         let j = b % 8;
@@ -119,7 +152,18 @@ pub fn base64_encode(input: &[u8]) -> String {
 /// Standard RFC 4648 base64 decoder.
 #[must_use]
 pub fn base64_decode(input: &str) -> Option<Vec<u8>> {
-    let raw: Vec<u8> = input.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
+    let bytes = input.as_bytes();
+    let raw: Cow<'_, [u8]> = if bytes.iter().any(u8::is_ascii_whitespace) {
+        Cow::Owned(
+            bytes
+                .iter()
+                .copied()
+                .filter(|b| !b.is_ascii_whitespace())
+                .collect(),
+        )
+    } else {
+        Cow::Borrowed(bytes)
+    };
     if !raw.len().is_multiple_of(4) {
         return None;
     }
@@ -142,15 +186,10 @@ pub fn base64_decode(input: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
+#[inline]
 fn b64_val(b: u8) -> Option<u8> {
-    match b {
-        b'A'..=b'Z' => Some(b - b'A'),
-        b'a'..=b'z' => Some(b - b'a' + 26),
-        b'0'..=b'9' => Some(b - b'0' + 52),
-        b'+' => Some(62),
-        b'/' => Some(63),
-        _ => None,
-    }
+    let v = B64_DECODE[b as usize];
+    (v != 0xff).then_some(v)
 }
 
 /// Percent-encodes bytes for safe inclusion in a Nix store URI query parameter (`NIX_REMOTE=local?...`).
@@ -196,5 +235,50 @@ mod tests {
             percent_encode_query_value(b"/tmp/my dir&a=b%1#x"),
             "/tmp/my%20dir%26a%3Db%251%23x"
         );
+    }
+
+    #[test]
+    fn deterministic_round_trip_across_lengths_0_to_64() {
+        let mut seed: u64 = 0x9e37_79b9_7f4a_7c15;
+        let mut next_byte = || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            (seed >> 56) as u8
+        };
+
+        for len in 0..=64 {
+            let data: Vec<u8> = (0..len).map(|_| next_byte()).collect();
+
+            let b32 = encode_nixbase32(&data);
+            assert_eq!(decode_nixbase32(&b32).unwrap(), data, "nixbase32 len={len}");
+
+            let hex = hex_encode(&data);
+            assert_eq!(hex_decode(&hex).unwrap(), data, "hex len={len}");
+
+            let b64 = base64_encode(&data);
+            assert_eq!(base64_decode(&b64).unwrap(), data, "base64 len={len}");
+
+            // Also verify whitespace-tolerant slow path in base64_decode.
+            let spaced = format!(" {b64}\r\n\t ");
+            assert_eq!(
+                base64_decode(&spaced).unwrap(),
+                data,
+                "base64 spaced len={len}"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_invalid_encodings() {
+        // Nix base32 omits e, o, u, t and is lowercase-only.
+        for bad in ["e", "o", "u", "t", "A", "0!"] {
+            assert!(decode_nixbase32(bad).is_none(), "expected reject for {bad}");
+        }
+        // Hex rejects odd length and non-hex chars.
+        assert!(hex_decode("abc").is_none());
+        assert!(hex_decode("zz").is_none());
+        // Base64 rejects bad lengths, invalid chars, and malformed padding.
+        for bad in ["abc", "====", "ab=c", "a!=="] {
+            assert!(base64_decode(bad).is_none(), "expected reject for {bad}");
+        }
     }
 }

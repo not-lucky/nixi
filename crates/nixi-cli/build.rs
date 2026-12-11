@@ -51,7 +51,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             (p, ver)
         }
         _ => {
-            if profile == "release" {
+            if profile == "release" || profile == "release-dist" {
                 return Err(
                     "release builds require NIXI_PAYLOAD_PATH to point to a verified runtime payload archive; \
                      run scripts/build-payload.sh first"

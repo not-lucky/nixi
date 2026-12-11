@@ -37,6 +37,21 @@ pub enum Action {
     Doctor { json: bool },
     /// `nixi update`
     Update,
+    /// `nixi self-update [--check]`
+    SelfUpdate { check: bool },
+    /// `nixi gc [--keep-flake <ref>...] [--dry-run]`
+    Gc {
+        keep_flakes: Vec<String>,
+        dry_run: bool,
+    },
+    /// `nixi dev-exec [--refresh] [--clean-dev-env] [-q|--quiet] <flake-ref> -- <cmd...>`
+    DevExec {
+        flake_ref: String,
+        refresh: bool,
+        clean_dev_env: bool,
+        quiet: bool,
+        command: Vec<OsString>,
+    },
     /// `nixi --version` / `-V`
     Version,
     /// `nixi --help` / `-h` / empty `argv`
@@ -182,12 +197,126 @@ pub fn parse_cli_args(argv: &[OsString]) -> Result<Action> {
             }
             Ok(Action::Update)
         }
+        "self-update" => match argv.get(2).and_then(|a| a.to_str()) {
+            None => Ok(Action::SelfUpdate { check: false }),
+            Some("--check") if argv.len() == 3 => Ok(Action::SelfUpdate { check: true }),
+            _ => Err(NixiError::usage(
+                "'nixi self-update' accepts only optional '--check'",
+            )),
+        },
+        "dev-exec" => parse_dev_exec_args(&argv[2..]),
+        "gc" => parse_gc_args(&argv[2..]),
         "--version" | "-V" => Ok(Action::Version),
         "--help" | "-h" => Ok(Action::Help),
         other => Err(NixiError::usage(format!(
             "unknown command '{other}'; run 'nixi --help' for usage"
         ))),
     }
+}
+
+fn parse_dev_exec_args(args: &[OsString]) -> Result<Action> {
+    let mut refresh = false;
+    let mut clean_dev_env = false;
+    let mut quiet = false;
+    let mut flake_ref: Option<String> = None;
+    let mut cmd_start: Option<usize> = None;
+
+    for (idx, arg) in args.iter().enumerate() {
+        if arg == "--" {
+            cmd_start = Some(idx + 1);
+            break;
+        }
+        let Some(s) = arg.to_str() else {
+            return Err(NixiError::usage(
+                "'nixi dev-exec' flake reference must be valid UTF-8",
+            ));
+        };
+        match s {
+            "--refresh" => refresh = true,
+            "--clean-dev-env" => clean_dev_env = true,
+            "-q" | "--quiet" => quiet = true,
+            flag if flag.starts_with('-') => {
+                return Err(NixiError::usage(format!(
+                    "unknown option '{flag}' for 'nixi dev-exec'"
+                )));
+            }
+            val => {
+                if flake_ref.is_some() {
+                    return Err(NixiError::usage(
+                        "'nixi dev-exec' expects a single <flake-ref> followed by '-- <cmd...>'",
+                    ));
+                }
+                flake_ref = Some(val.to_string());
+            }
+        }
+    }
+
+    let Some(flake_ref) = flake_ref else {
+        return Err(NixiError::usage(
+            "usage: nixi dev-exec [--refresh] [--clean-dev-env] [-q|--quiet] <flake-ref> -- <cmd...>",
+        ));
+    };
+    let Some(start) = cmd_start else {
+        return Err(NixiError::usage(
+            "missing '-- <cmd...>' separator in 'nixi dev-exec'",
+        ));
+    };
+    let command = args[start..].to_vec();
+    if command.is_empty() {
+        return Err(NixiError::usage(
+            "missing command after '--' in 'nixi dev-exec'",
+        ));
+    }
+
+    Ok(Action::DevExec {
+        flake_ref,
+        refresh,
+        clean_dev_env,
+        quiet,
+        command,
+    })
+}
+
+fn parse_gc_args(args: &[OsString]) -> Result<Action> {
+    let mut keep_flakes = Vec::new();
+    let mut dry_run = false;
+    let mut idx = 0;
+
+    while idx < args.len() {
+        let Some(s) = args[idx].to_str() else {
+            return Err(NixiError::usage("'nixi gc' arguments must be valid UTF-8"));
+        };
+        if s == "--dry-run" {
+            dry_run = true;
+            idx += 1;
+        } else if s == "--keep-flake" {
+            let Some(val) = args.get(idx + 1).and_then(|a| a.to_str()) else {
+                return Err(NixiError::usage(
+                    "'--keep-flake' requires a <flake-ref> value",
+                ));
+            };
+            if val.is_empty() {
+                return Err(NixiError::usage("'--keep-flake' value must not be empty"));
+            }
+            keep_flakes.push(val.to_string());
+            idx += 2;
+        } else if let Some(val) = s.strip_prefix("--keep-flake=") {
+            if val.is_empty() {
+                return Err(NixiError::usage("'--keep-flake=' value must not be empty"));
+            }
+            keep_flakes.push(val.to_string());
+            idx += 1;
+        } else {
+            return Err(NixiError::usage(format!(
+                "unknown argument '{s}' for 'nixi gc'"
+            )));
+        }
+    }
+
+    Ok(Action::Gc {
+        keep_flakes,
+        dry_run,
+    })
 }
 
 /// Concise plain-English usage text (`specs/09` §1).
@@ -201,6 +330,9 @@ USAGE:
   nixi uninstall             Remove nix* shims and PATH edits (preserves NIXI_HOME)
   nixi doctor [--json]       Diagnose Linux engines, profile shims, TLS/proxy, and runtime health
   nixi update                Verify and atomically self-update nixi and its bundled Nix runtime
+  nixi self-update [--check] Check or atomically update nixi from the latest GitHub release
+  nixi dev-exec [opts] <ref> -- <cmd...>  Run <cmd...> inside a cached flake devShell
+  nixi gc [--keep-flake <ref>...] [--dry-run]  Pin active flake roots and garbage-collect store
   nixi <nix-cmd> [args...]   Portable mode without installing (e.g. ./nixi nix eval --expr '1+1')
   nixi --version | -V        Print nixi and embedded Nix versions
   nixi --help    | -h        Show this help message
@@ -276,12 +408,81 @@ mod tests {
             Action::Update
         );
         assert_eq!(
+            parse_argv(&os(&["nixi", "self-update"])).unwrap(),
+            Action::SelfUpdate { check: false }
+        );
+        assert_eq!(
+            parse_argv(&os(&["nixi", "self-update", "--check"])).unwrap(),
+            Action::SelfUpdate { check: true }
+        );
+        assert_eq!(
+            parse_argv(&os(&["nixi", "self-update", "--bogus"]))
+                .unwrap_err()
+                .exit_code(),
+            exit_code::USAGE
+        );
+        assert_eq!(
             parse_argv(&os(&["nixi", INTERNAL_ABI_CHECK_ARG])).unwrap(),
             Action::InternalAbiCheck
         );
         assert_eq!(
             parse_argv(&os(&["nixi", INTERNAL_BOOTSTRAP_ARG])).unwrap(),
             Action::InternalBootstrap
+        );
+
+        assert_eq!(
+            parse_argv(&os(&[
+                "nixi",
+                "dev-exec",
+                "--refresh",
+                "--clean-dev-env",
+                ".#formal",
+                "--",
+                "cargo",
+                "test"
+            ]))
+            .unwrap(),
+            Action::DevExec {
+                flake_ref: ".#formal".to_string(),
+                refresh: true,
+                clean_dev_env: true,
+                quiet: false,
+                command: os(&["cargo", "test"]),
+            }
+        );
+        assert_eq!(
+            parse_argv(&os(&["nixi", "dev-exec", ".#formal"]))
+                .unwrap_err()
+                .exit_code(),
+            exit_code::USAGE
+        );
+        assert_eq!(
+            parse_argv(&os(&["nixi", "dev-exec", ".#formal", "--"]))
+                .unwrap_err()
+                .exit_code(),
+            exit_code::USAGE
+        );
+
+        assert_eq!(
+            parse_argv(&os(&[
+                "nixi",
+                "gc",
+                "--keep-flake",
+                ".#default",
+                "--keep-flake=.#formal",
+                "--dry-run"
+            ]))
+            .unwrap(),
+            Action::Gc {
+                keep_flakes: vec![".#default".to_string(), ".#formal".to_string()],
+                dry_run: true,
+            }
+        );
+        assert_eq!(
+            parse_argv(&os(&["nixi", "gc", "--keep-flake"]))
+                .unwrap_err()
+                .exit_code(),
+            exit_code::USAGE
         );
 
         let err = parse_argv(&os(&["nixi", "bogus"])).unwrap_err();
