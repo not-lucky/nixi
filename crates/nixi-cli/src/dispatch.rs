@@ -39,14 +39,18 @@ pub enum Action {
     Update,
     /// `nixi self-update [--check]`
     SelfUpdate { check: bool },
-    /// `nixi gc [--keep-flake <ref>...] [--dry-run]`
+    /// `nixi gc [--keep-flake <ref>...] [--dry-run] [--json] [--verbose]`
     Gc {
         keep_flakes: Vec<String>,
         dry_run: bool,
+        json: bool,
+        verbose: bool,
     },
     /// `nixi dev-exec [--refresh] [--clean-dev-env] [-q|--quiet] <flake-ref> -- <cmd...>`
+    /// or `nixi dev-exec --warm [--refresh] [--clean-dev-env] [-q|--quiet] <flake-ref>...`
     DevExec {
-        flake_ref: String,
+        flake_refs: Vec<String>,
+        warm: bool,
         refresh: bool,
         clean_dev_env: bool,
         quiet: bool,
@@ -215,10 +219,11 @@ pub fn parse_cli_args(argv: &[OsString]) -> Result<Action> {
 }
 
 fn parse_dev_exec_args(args: &[OsString]) -> Result<Action> {
+    let mut warm = false;
     let mut refresh = false;
     let mut clean_dev_env = false;
     let mut quiet = false;
-    let mut flake_ref: Option<String> = None;
+    let mut flake_refs: Vec<String> = Vec::new();
     let mut cmd_start: Option<usize> = None;
 
     for (idx, arg) in args.iter().enumerate() {
@@ -232,6 +237,7 @@ fn parse_dev_exec_args(args: &[OsString]) -> Result<Action> {
             ));
         };
         match s {
+            "--warm" => warm = true,
             "--refresh" => refresh = true,
             "--clean-dev-env" => clean_dev_env = true,
             "-q" | "--quiet" => quiet = true,
@@ -241,21 +247,38 @@ fn parse_dev_exec_args(args: &[OsString]) -> Result<Action> {
                 )));
             }
             val => {
-                if flake_ref.is_some() {
-                    return Err(NixiError::usage(
-                        "'nixi dev-exec' expects a single <flake-ref> followed by '-- <cmd...>'",
-                    ));
-                }
-                flake_ref = Some(val.to_string());
+                flake_refs.push(val.to_string());
             }
         }
     }
 
-    let Some(flake_ref) = flake_ref else {
+    if flake_refs.is_empty() {
         return Err(NixiError::usage(
-            "usage: nixi dev-exec [--refresh] [--clean-dev-env] [-q|--quiet] <flake-ref> -- <cmd...>",
+            "usage: nixi dev-exec [--refresh] [--clean-dev-env] [-q|--quiet] <flake-ref> -- <cmd...> | nixi dev-exec --warm <flake-ref>...",
         ));
-    };
+    }
+
+    if warm {
+        if cmd_start.is_some() {
+            return Err(NixiError::usage(
+                "'nixi dev-exec --warm' does not accept '-- <cmd...>'",
+            ));
+        }
+        return Ok(Action::DevExec {
+            flake_refs,
+            warm: true,
+            refresh,
+            clean_dev_env,
+            quiet,
+            command: Vec::new(),
+        });
+    }
+
+    if flake_refs.len() > 1 {
+        return Err(NixiError::usage(
+            "'nixi dev-exec' expects a single <flake-ref> followed by '-- <cmd...>' (use '--warm' to pre-warm multiple flake refs)",
+        ));
+    }
     let Some(start) = cmd_start else {
         return Err(NixiError::usage(
             "missing '-- <cmd...>' separator in 'nixi dev-exec'",
@@ -269,7 +292,8 @@ fn parse_dev_exec_args(args: &[OsString]) -> Result<Action> {
     }
 
     Ok(Action::DevExec {
-        flake_ref,
+        flake_refs,
+        warm: false,
         refresh,
         clean_dev_env,
         quiet,
@@ -280,6 +304,8 @@ fn parse_dev_exec_args(args: &[OsString]) -> Result<Action> {
 fn parse_gc_args(args: &[OsString]) -> Result<Action> {
     let mut keep_flakes = Vec::new();
     let mut dry_run = false;
+    let mut json = false;
+    let mut verbose = false;
     let mut idx = 0;
 
     while idx < args.len() {
@@ -288,6 +314,12 @@ fn parse_gc_args(args: &[OsString]) -> Result<Action> {
         };
         if s == "--dry-run" {
             dry_run = true;
+            idx += 1;
+        } else if s == "--json" {
+            json = true;
+            idx += 1;
+        } else if s == "--verbose" || s == "-v" {
+            verbose = true;
             idx += 1;
         } else if s == "--keep-flake" {
             let Some(val) = args.get(idx + 1).and_then(|a| a.to_str()) else {
@@ -316,6 +348,8 @@ fn parse_gc_args(args: &[OsString]) -> Result<Action> {
     Ok(Action::Gc {
         keep_flakes,
         dry_run,
+        json,
+        verbose,
     })
 }
 
@@ -332,7 +366,8 @@ USAGE:
   nixi update                Verify and atomically self-update nixi and its bundled Nix runtime
   nixi self-update [--check] Check or atomically update nixi from the latest GitHub release
   nixi dev-exec [opts] <ref> -- <cmd...>  Run <cmd...> inside a cached flake devShell
-  nixi gc [--keep-flake <ref>...] [--dry-run]  Pin active flake roots and garbage-collect store
+  nixi dev-exec --warm <ref>...           Pre-populate cached devShell scripts for flake refs
+  nixi gc [--keep-flake <ref>...] [--dry-run] [--json] [--verbose]  Pin active flake roots and GC store
   nixi <nix-cmd> [args...]   Portable mode without installing (e.g. ./nixi nix eval --expr '1+1')
   nixi --version | -V        Print nixi and embedded Nix versions
   nixi --help    | -h        Show this help message
@@ -443,12 +478,30 @@ mod tests {
             ]))
             .unwrap(),
             Action::DevExec {
-                flake_ref: ".#formal".to_string(),
+                flake_refs: vec![".#formal".to_string()],
+                warm: false,
                 refresh: true,
                 clean_dev_env: true,
                 quiet: false,
                 command: os(&["cargo", "test"]),
             }
+        );
+        assert_eq!(
+            parse_argv(&os(&["nixi", "dev-exec", "--warm", ".#ci", ".#formal",])).unwrap(),
+            Action::DevExec {
+                flake_refs: vec![".#ci".to_string(), ".#formal".to_string()],
+                warm: true,
+                refresh: false,
+                clean_dev_env: false,
+                quiet: false,
+                command: Vec::new(),
+            }
+        );
+        assert_eq!(
+            parse_argv(&os(&["nixi", "dev-exec", "--warm", ".#ci", "--", "true"]))
+                .unwrap_err()
+                .exit_code(),
+            exit_code::USAGE
         );
         assert_eq!(
             parse_argv(&os(&["nixi", "dev-exec", ".#formal"]))
@@ -470,12 +523,16 @@ mod tests {
                 "--keep-flake",
                 ".#default",
                 "--keep-flake=.#formal",
-                "--dry-run"
+                "--dry-run",
+                "--json",
+                "--verbose"
             ]))
             .unwrap(),
             Action::Gc {
                 keep_flakes: vec![".#default".to_string(), ".#formal".to_string()],
                 dry_run: true,
+                json: true,
+                verbose: true,
             }
         );
         assert_eq!(

@@ -357,6 +357,8 @@ fn dispatch_action(action: Action, stdout: &mut dyn Write, stderr: &mut dyn Writ
         Action::Gc {
             keep_flakes,
             dry_run,
+            json,
+            verbose,
         } => {
             let cfg = match EnvConfig::from_process_env() {
                 Ok(c) => c,
@@ -369,6 +371,8 @@ fn dispatch_action(action: Action, stdout: &mut dyn Write, stderr: &mut dyn Writ
             let args = GcArgs {
                 keep_flakes,
                 dry_run,
+                json,
+                verbose,
             };
             match run_gc(&cfg, &paths, &args, stdout, stderr) {
                 Ok(code) => code,
@@ -379,7 +383,8 @@ fn dispatch_action(action: Action, stdout: &mut dyn Write, stderr: &mut dyn Writ
             }
         }
         Action::DevExec {
-            flake_ref,
+            flake_refs,
+            warm,
             refresh,
             clean_dev_env,
             quiet,
@@ -394,13 +399,14 @@ fn dispatch_action(action: Action, stdout: &mut dyn Write, stderr: &mut dyn Writ
             };
             let paths = NixiPaths::new(cfg.nixi_home.clone());
             let args = DevExecArgs {
-                flake_ref,
+                flake_refs,
+                warm,
                 refresh,
                 clean_dev_env,
                 quiet,
                 command,
             };
-            match run_dev_exec(&cfg, &paths, &args, stderr) {
+            match run_dev_exec(&cfg, &paths, &args, stdout, stderr) {
                 Ok(code) => code,
                 Err(err) => {
                     let _ = writeln_pipe_safe(stderr, &err.format_for_stderr(cfg.debug));

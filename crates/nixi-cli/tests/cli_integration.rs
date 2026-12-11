@@ -1069,3 +1069,281 @@ fn gc_pins_flake_roots_sweeps_stale_origins_and_reports_dry_run_and_freed_bytes(
         "expected store gc in log:\n{calls}"
     );
 }
+
+#[test]
+fn gc_collapses_temproot_spam_supports_verbose_and_emits_structured_json() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    let nixi_home = dir.path().join("nixi-home");
+    let project = dir.path().join("project");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&project).unwrap();
+    fs::write(project.join("flake.nix"), "{ outputs = _: {}; }\n").unwrap();
+
+    let init = Command::new(NIXI_BIN)
+        .args(["nix", "--version"])
+        .env("HOME", &home)
+        .env("NIXI_HOME", &nixi_home)
+        .env_remove("NIXI_ENGINE")
+        .output()
+        .unwrap();
+    assert_eq!(init.status.code(), Some(0));
+
+    let garbage = nixi_home.join("store/zzz888-garbage");
+    fs::create_dir_all(&garbage).unwrap();
+    fs::write(garbage.join("blob.bin"), vec![b'x'; 2048]).unwrap();
+
+    // Stub emits 25 stale temproot lines on stderr for both --dry-run and live GC.
+    let nix_bin = nixi_home.join("runtime/current/bin/nix");
+    let stub = format!(
+        "#!/bin/sh\nif [ \"$1\" = \"develop\" ]; then\n  exit 0\nfi\nif [ \"$1\" = \"store\" ] && [ \"$2\" = \"gc\" ]; then\n  i=1\n  while [ $i -le 25 ]; do\n    echo \"removing stale temporary roots file \\\"/nix/var/nix/temproots/$i\\\"\" >&2\n    i=$((i + 1))\n  done\n  if [ \"$3\" = \"--dry-run\" ]; then\n    echo \"/nix/store/zzz888-garbage\"\n    exit 0\n  fi\n  rm -rf /nix/store/zzz888-garbage \"{garbage}\"\n  echo \"1 store paths deleted, 2.00 KiB freed\"\n  exit 0\nfi\nexit 1\n",
+        garbage = garbage.display()
+    );
+    fs::write(&nix_bin, stub).unwrap();
+    fs::set_permissions(&nix_bin, fs::Permissions::from_mode(0o755)).unwrap();
+
+    // 1. Default dry-run collapses 25 temproot lines into a single summary line on stderr.
+    let dry = Command::new(NIXI_BIN)
+        .args([
+            "gc",
+            "--keep-flake",
+            ".#ci",
+            "--keep-flake",
+            ".#formal",
+            "--dry-run",
+        ])
+        .current_dir(&project)
+        .env("HOME", &home)
+        .env("NIXI_HOME", &nixi_home)
+        .env_remove("NIXI_ENGINE")
+        .output()
+        .unwrap();
+    assert_eq!(dry.status.code(), Some(0));
+    let dry_err = String::from_utf8_lossy(&dry.stderr);
+    assert!(
+        dry_err.contains("Swept 25 stale temproot(s)."),
+        "expected collapsed summary in stderr: {dry_err}"
+    );
+    assert!(
+        !dry_err.contains("removing stale temporary roots file"),
+        "expected raw temproot lines suppressed by default: {dry_err}"
+    );
+
+    // 2. --verbose preserves all raw temproot lines.
+    let verbose = Command::new(NIXI_BIN)
+        .args(["gc", "--keep-flake", ".#ci", "--dry-run", "--verbose"])
+        .current_dir(&project)
+        .env("HOME", &home)
+        .env("NIXI_HOME", &nixi_home)
+        .env_remove("NIXI_ENGINE")
+        .output()
+        .unwrap();
+    assert_eq!(verbose.status.code(), Some(0));
+    let verb_err = String::from_utf8_lossy(&verbose.stderr);
+    assert_eq!(
+        verb_err
+            .lines()
+            .filter(|l| l.contains("removing stale temporary roots file"))
+            .count(),
+        25
+    );
+
+    // 3. --dry-run --json emits pure structured JSON on stdout.
+    let dry_json = Command::new(NIXI_BIN)
+        .args([
+            "gc",
+            "--keep-flake",
+            ".#ci",
+            "--keep-flake",
+            ".#formal",
+            "--dry-run",
+            "--json",
+        ])
+        .current_dir(&project)
+        .env("HOME", &home)
+        .env("NIXI_HOME", &nixi_home)
+        .env_remove("NIXI_ENGINE")
+        .output()
+        .unwrap();
+    assert_eq!(dry_json.status.code(), Some(0));
+    let dry_json_out = String::from_utf8_lossy(&dry_json.stdout);
+    assert!(
+        dry_json_out.trim_start().starts_with('{'),
+        "stdout: {dry_json_out}"
+    );
+    assert!(
+        dry_json_out.trim_end().ends_with('}'),
+        "stdout: {dry_json_out}"
+    );
+    assert!(
+        dry_json_out.contains("\"dry_run\": true"),
+        "stdout: {dry_json_out}"
+    );
+    assert!(
+        dry_json_out.contains("\"reclaimed_bytes\": 2048"),
+        "stdout: {dry_json_out}"
+    );
+    assert!(
+        dry_json_out.contains("\"reclaimed_paths\": 1"),
+        "stdout: {dry_json_out}"
+    );
+    assert!(
+        dry_json_out.contains("\"pinned_roots\": [\".#ci\", \".#formal\"]"),
+        "stdout: {dry_json_out}"
+    );
+    assert!(
+        dry_json_out.contains("\"stale_temproots_swept\": 25"),
+        "stdout: {dry_json_out}"
+    );
+    assert!(
+        dry_json_out.contains("\"disk_free_bytes\":"),
+        "stdout: {dry_json_out}"
+    );
+
+    // 4. Live --json deletes garbage and reports reclaimed_bytes, reclaimed_paths, pinned_roots, disk_free_bytes.
+    let live_json = Command::new(NIXI_BIN)
+        .args(["gc", "--keep-flake", ".#ci", "--json"])
+        .current_dir(&project)
+        .env("HOME", &home)
+        .env("NIXI_HOME", &nixi_home)
+        .env_remove("NIXI_ENGINE")
+        .output()
+        .unwrap();
+    assert_eq!(live_json.status.code(), Some(0));
+    let live_json_out = String::from_utf8_lossy(&live_json.stdout);
+    assert!(
+        live_json_out.contains("\"dry_run\": false"),
+        "stdout: {live_json_out}"
+    );
+    assert!(
+        live_json_out.contains("\"reclaimed_bytes\": 2048"),
+        "stdout: {live_json_out}"
+    );
+    assert!(
+        live_json_out.contains("\"reclaimed_paths\": 1"),
+        "stdout: {live_json_out}"
+    );
+    assert!(
+        live_json_out.contains("\"pinned_roots\": [\".#ci\"]"),
+        "stdout: {live_json_out}"
+    );
+    assert!(
+        live_json_out.contains("\"stale_temproots_swept\": 25"),
+        "stdout: {live_json_out}"
+    );
+    assert!(!garbage.exists());
+}
+
+#[test]
+fn dev_exec_warm_prepopulates_multiple_flake_refs_for_instant_cache_hits() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    let nixi_home = dir.path().join("nixi-home");
+    let cache_home = dir.path().join("cache");
+    let project = dir.path().join("repo");
+    let counter_file = dir.path().join("eval-count");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&cache_home).unwrap();
+    fs::create_dir_all(&project).unwrap();
+    fs::write(project.join("flake.nix"), "{ outputs = _: {}; }\n").unwrap();
+    fs::write(project.join("flake.lock"), "{\"version\": 7}\n").unwrap();
+
+    let init = Command::new(NIXI_BIN)
+        .args(["nix", "--version"])
+        .env("HOME", &home)
+        .env("NIXI_HOME", &nixi_home)
+        .env_remove("NIXI_ENGINE")
+        .output()
+        .unwrap();
+    assert_eq!(init.status.code(), Some(0));
+
+    let nix_bin = nixi_home.join("runtime/current/bin/nix");
+    let stub = format!(
+        "#!/bin/sh\nif [ \"$1\" = \"print-dev-env\" ]; then\n  c=0\n  [ -f \"{cnt}\" ] && c=$(cat \"{cnt}\")\n  echo $((c + 1)) > \"{cnt}\"\n  echo \"export WARM_REF='$3'\"\n  exit 0\nfi\nexit 1\n",
+        cnt = counter_file.display()
+    );
+    fs::write(&nix_bin, stub).unwrap();
+    fs::set_permissions(&nix_bin, fs::Permissions::from_mode(0o755)).unwrap();
+
+    // 1. Pre-warm both .#ci and .#formal in one shot (count=2).
+    let warm1 = Command::new(NIXI_BIN)
+        .args(["dev-exec", "--warm", ".#ci", ".#formal"])
+        .current_dir(&project)
+        .env("HOME", &home)
+        .env("NIXI_HOME", &nixi_home)
+        .env("XDG_CACHE_HOME", &cache_home)
+        .env_remove("NIXI_ENGINE")
+        .output()
+        .unwrap();
+    assert_eq!(
+        warm1.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&warm1.stderr)
+    );
+    let warm1_out = String::from_utf8_lossy(&warm1.stdout);
+    assert!(
+        warm1_out.contains("dev-exec warm: .#ci (warmed)"),
+        "stdout: {warm1_out}"
+    );
+    assert!(
+        warm1_out.contains("dev-exec warm: .#formal (warmed)"),
+        "stdout: {warm1_out}"
+    );
+    assert_eq!(fs::read_to_string(&counter_file).unwrap().trim(), "2");
+
+    // 2. First real commands for both refs hit cache immediately (count stays 2).
+    for flake_ref in [".#ci", ".#formal"] {
+        let out = Command::new(NIXI_BIN)
+            .args(["dev-exec", flake_ref, "--", "sh", "-c", "echo $WARM_REF"])
+            .current_dir(&project)
+            .env("HOME", &home)
+            .env("NIXI_HOME", &nixi_home)
+            .env("XDG_CACHE_HOME", &cache_home)
+            .env_remove("IN_NIX_SHELL")
+            .env_remove("NIXI_ENGINE")
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(0));
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), flake_ref);
+    }
+    assert_eq!(fs::read_to_string(&counter_file).unwrap().trim(), "2");
+
+    // 3. Re-running --warm reports cached without re-evaluating; --warm --refresh re-evaluates both (count=4).
+    let warm2 = Command::new(NIXI_BIN)
+        .args(["dev-exec", "--warm", ".#ci", ".#formal"])
+        .current_dir(&project)
+        .env("HOME", &home)
+        .env("NIXI_HOME", &nixi_home)
+        .env("XDG_CACHE_HOME", &cache_home)
+        .env_remove("NIXI_ENGINE")
+        .output()
+        .unwrap();
+    assert_eq!(warm2.status.code(), Some(0));
+    let warm2_out = String::from_utf8_lossy(&warm2.stdout);
+    assert!(
+        warm2_out.contains("dev-exec warm: .#ci (cached)"),
+        "stdout: {warm2_out}"
+    );
+    assert!(
+        warm2_out.contains("dev-exec warm: .#formal (cached)"),
+        "stdout: {warm2_out}"
+    );
+    assert_eq!(fs::read_to_string(&counter_file).unwrap().trim(), "2");
+
+    let warm3 = Command::new(NIXI_BIN)
+        .args(["dev-exec", "--warm", "--refresh", ".#ci", ".#formal"])
+        .current_dir(&project)
+        .env("HOME", &home)
+        .env("NIXI_HOME", &nixi_home)
+        .env("XDG_CACHE_HOME", &cache_home)
+        .env_remove("NIXI_ENGINE")
+        .output()
+        .unwrap();
+    assert_eq!(warm3.status.code(), Some(0));
+    assert_eq!(fs::read_to_string(&counter_file).unwrap().trim(), "4");
+}

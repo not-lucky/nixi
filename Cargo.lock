@@ -394,7 +394,7 @@ dependencies = [
 
 [[package]]
 name = "nixi-cli"
-version = "0.5.2"
+version = "0.5.3"
 dependencies = [
  "flate2",
  "nixi-core",
@@ -412,14 +412,14 @@ dependencies = [
 
 [[package]]
 name = "nixi-core"
-version = "0.5.2"
+version = "0.5.3"
 dependencies = [
  "proptest",
 ]
 
 [[package]]
 name = "nixi-engines"
-version = "0.5.2"
+version = "0.5.3"
 dependencies = [
  "libc",
  "nixi-core",
@@ -431,7 +431,7 @@ dependencies = [
 
 [[package]]
 name = "nixi-platform"
-version = "0.5.2"
+version = "0.5.3"
 dependencies = [
  "libc",
  "nixi-core",
@@ -443,7 +443,7 @@ dependencies = [
 
 [[package]]
 name = "nixi-store"
-version = "0.5.2"
+version = "0.5.3"
 dependencies = [
  "criterion",
  "flate2",

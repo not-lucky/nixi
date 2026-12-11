@@ -1,4 +1,4 @@
-//! Safe flake-aware Nix store garbage collection (`nixi gc [--keep-flake <ref>...] [--dry-run]`).
+//! Safe flake-aware Nix store garbage collection (`nixi gc [--keep-flake <ref>...] [--dry-run] [--json] [--verbose]`).
 
 use std::ffi::OsString;
 use std::fs;
@@ -25,6 +25,20 @@ use crate::payload;
 pub struct GcArgs {
     pub keep_flakes: Vec<String>,
     pub dry_run: bool,
+    pub json: bool,
+    pub verbose: bool,
+}
+
+/// Structured summary of a `nixi gc` invocation (used by `--json`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GcReport {
+    pub dry_run: bool,
+    pub reclaimed_bytes: u64,
+    pub reclaimed_paths: usize,
+    pub pinned_roots: Vec<String>,
+    pub stale_gcroots_removed: Vec<String>,
+    pub stale_temproots_swept: usize,
+    pub disk_free_bytes: Option<u64>,
 }
 
 /// Resolves the effective list of flake references to pin before GC.
@@ -141,7 +155,120 @@ pub fn format_bytes(bytes: u64) -> String {
     }
 }
 
-/// Runs `nixi gc [--keep-flake <ref>...] [--dry-run]`.
+/// Returns `true` if `line` is Nix's per-file stale temporary root removal notice
+/// (e.g. `removing stale temporary roots file '/nix/var/nix/temproots/...'`).
+#[must_use]
+pub fn is_stale_temproot_line(line: &str) -> bool {
+    let trimmed = line.trim();
+    let body = trimmed.strip_prefix("warning:").map_or(trimmed, str::trim);
+    body.starts_with("removing stale temporary roots file ")
+}
+
+/// Filters stale temporary root lines out of `nix store gc` output unless `verbose` is enabled.
+///
+/// Returns `(filtered_output, swept_temproots_count)`.
+#[must_use]
+pub fn filter_gc_temproot_lines(raw: &str, verbose: bool) -> (String, usize) {
+    let mut swept = 0usize;
+    let mut kept = String::with_capacity(if verbose { raw.len() } else { 0 });
+    for line in raw.lines() {
+        if is_stale_temproot_line(line) {
+            swept += 1;
+            if verbose {
+                kept.push_str(line);
+                kept.push('\n');
+            }
+        } else {
+            kept.push_str(line);
+            kept.push('\n');
+        }
+    }
+    (kept, swept)
+}
+
+/// Extracts the number of deleted store paths reported by `nix store gc` output, falling back
+/// to `fallback_delta` (computed from store directory entry counts before vs. after GC).
+#[must_use]
+pub fn count_reclaimed_paths(stdout: &str, stderr: &str, fallback_delta: usize) -> usize {
+    let mut deleting_lines = 0usize;
+    for text in [stdout, stderr] {
+        for line in text.lines() {
+            let trimmed = line.trim();
+            if trimmed.starts_with("deleting '/nix/store/")
+                || trimmed.starts_with("deleting \"/nix/store/")
+            {
+                deleting_lines += 1;
+            }
+            if let Some(prefix) = trimmed.strip_suffix(" store paths deleted,")
+                && let Ok(n) = prefix.trim().parse::<usize>()
+            {
+                return n;
+            }
+            if let Some((before, _)) = trimmed.split_once(" store paths deleted,")
+                && let Ok(n) = before.trim().parse::<usize>()
+            {
+                return n;
+            }
+        }
+    }
+    if deleting_lines > 0 {
+        deleting_lines
+    } else {
+        fallback_delta
+    }
+}
+
+/// Formats a [`GcReport`] as a pretty-printed JSON object.
+#[must_use]
+pub fn format_gc_json(report: &GcReport) -> String {
+    let pinned: Vec<String> = report.pinned_roots.iter().map(|s| json_str(s)).collect();
+    let stale: Vec<String> = report
+        .stale_gcroots_removed
+        .iter()
+        .map(|s| json_str(s))
+        .collect();
+    let disk_free = report
+        .disk_free_bytes
+        .map_or_else(|| "null".to_string(), |b| b.to_string());
+
+    format!(
+        "{{\n  \"dry_run\": {},\n  \"reclaimed_bytes\": {},\n  \"reclaimed_paths\": {},\n  \"pinned_roots\": [{}],\n  \"stale_gcroots_removed\": [{}],\n  \"stale_temproots_swept\": {},\n  \"disk_free_bytes\": {}\n}}",
+        report.dry_run,
+        report.reclaimed_bytes,
+        report.reclaimed_paths,
+        pinned.join(", "),
+        stale.join(", "),
+        report.stale_temproots_swept,
+        disk_free,
+    )
+}
+
+fn json_str(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                use std::fmt::Write as _;
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+fn count_dir_entries(dir: &Path) -> usize {
+    fs::read_dir(dir).map(|it| it.count()).unwrap_or(0)
+}
+
+/// Runs `nixi gc [--keep-flake <ref>...] [--dry-run] [--json] [--verbose]`.
 pub fn run_gc(
     cfg: &EnvConfig,
     paths: &NixiPaths,
@@ -161,7 +288,7 @@ pub fn run_gc(
 
     // 1. Clean (or report on dry-run) stale GC roots for deleted repos.
     let stale = sweep_stale_gcroots(&gcroots_dir, args.dry_run);
-    if !stale.is_empty() {
+    if !args.json && !stale.is_empty() {
         if args.dry_run {
             let _ = writeln_pipe_safe(
                 stdout,
@@ -190,13 +317,15 @@ pub fn run_gc(
     // 2. Pin requested (or default cwd) flake devShells as indirect GC roots.
     if !effective_keep.is_empty() {
         if args.dry_run {
-            let _ = writeln_pipe_safe(
-                stdout,
-                &format!(
-                    "Dry-run: would pin GC root(s) for: {}",
-                    effective_keep.join(", ")
-                ),
-            );
+            if !args.json {
+                let _ = writeln_pipe_safe(
+                    stdout,
+                    &format!(
+                        "Dry-run: would pin GC root(s) for: {}",
+                        effective_keep.join(", ")
+                    ),
+                );
+            }
         } else {
             fs::create_dir_all(&gcroots_dir).map_err(|e| {
                 NixiError::general(format!(
@@ -208,25 +337,31 @@ pub fn run_gc(
             for flake_ref in &effective_keep {
                 let (stem, origin_dir) = gcroot_stem(flake_ref, &cwd);
                 let profile_path = gcroots_dir.join(&stem);
-                let status = Command::new(&current_exe)
-                    .args([
-                        OsString::from("nix"),
-                        OsString::from("develop"),
-                        OsString::from(flake_ref),
-                        OsString::from("--profile"),
-                        profile_path.as_os_str().to_os_string(),
-                        OsString::from("--command"),
-                        OsString::from("true"),
-                    ])
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::inherit())
-                    .status()
-                    .map_err(|e| {
-                        NixiError::general(format!("failed to pin GC root for '{flake_ref}'"))
-                            .with_detail(e.to_string())
-                    })?;
-                if !status.success() {
+                let mut cmd = Command::new(&current_exe);
+                cmd.args([
+                    OsString::from("nix"),
+                    OsString::from("develop"),
+                    OsString::from(flake_ref),
+                    OsString::from("--profile"),
+                    profile_path.as_os_str().to_os_string(),
+                    OsString::from("--command"),
+                    OsString::from("true"),
+                ])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(if args.json {
+                    Stdio::piped()
+                } else {
+                    Stdio::inherit()
+                });
+                let output = cmd.output().map_err(|e| {
+                    NixiError::general(format!("failed to pin GC root for '{flake_ref}'"))
+                        .with_detail(e.to_string())
+                })?;
+                if !output.status.success() {
+                    if args.json && !output.stderr.is_empty() {
+                        let _ = stderr.write_all(&output.stderr);
+                    }
                     return Err(NixiError::general(format!(
                         "failed to pin GC root for '{flake_ref}' (aborting GC to protect active devShells)"
                     )));
@@ -236,14 +371,16 @@ pub fn run_gc(
                     let content = format!("{}\n", dir.display());
                     let _ = atomic_write_file(&origin_file, content.as_bytes(), 0o600, false);
                 }
-                let _ = writeln_pipe_safe(
-                    stdout,
-                    &format!(
-                        "Pinned GC root '{}' -> {}",
-                        flake_ref,
-                        profile_path.display()
-                    ),
-                );
+                if !args.json {
+                    let _ = writeln_pipe_safe(
+                        stdout,
+                        &format!(
+                            "Pinned GC root '{}' -> {}",
+                            flake_ref,
+                            profile_path.display()
+                        ),
+                    );
+                }
             }
         }
     }
@@ -255,20 +392,54 @@ pub fn run_gc(
             .args(["nix", "store", "gc", "--dry-run"])
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::inherit())
+            .stderr(Stdio::piped())
             .output()
             .map_err(|e| {
                 NixiError::general("failed to run 'nix store gc --dry-run'")
                     .with_detail(e.to_string())
             })?;
+        let stderr_raw = String::from_utf8_lossy(&output.stderr);
+        let (filtered_err, swept_err) = filter_gc_temproot_lines(&stderr_raw, args.verbose);
+        let stdout_raw = String::from_utf8_lossy(&output.stdout);
+        let (filtered_out, swept_out) = filter_gc_temproot_lines(&stdout_raw, args.verbose);
+        let swept_temproots = swept_err + swept_out;
+
         if !output.status.success() {
+            if !filtered_err.is_empty() {
+                let _ = stderr.write_all(filtered_err.as_bytes());
+            }
             return Ok(exit_status_to_u8(output.status));
         }
-        let stdout_str = String::from_utf8_lossy(&output.stdout);
-        let (path_count, reclaimable) = sum_store_paths_bytes(&stdout_str, paths, use_host_store);
-        let free_str = disk_free_bytes(paths.root())
+
+        let (path_count, reclaimable) = sum_store_paths_bytes(&filtered_out, paths, use_host_store);
+        let free_bytes = disk_free_bytes(paths.root()).ok();
+
+        if args.json {
+            let report = GcReport {
+                dry_run: true,
+                reclaimed_bytes: reclaimable,
+                reclaimed_paths: path_count,
+                pinned_roots: effective_keep,
+                stale_gcroots_removed: stale,
+                stale_temproots_swept: swept_temproots,
+                disk_free_bytes: free_bytes,
+            };
+            let _ = writeln_pipe_safe(stdout, &format_gc_json(&report));
+            return Ok(0);
+        }
+
+        if !filtered_err.is_empty() {
+            let _ = stderr.write_all(filtered_err.as_bytes());
+        }
+        if !args.verbose && swept_temproots > 0 {
+            let _ = writeln_pipe_safe(
+                stderr,
+                &format!("Swept {swept_temproots} stale temproot(s)."),
+            );
+        }
+        let free_str = free_bytes
             .map(format_bytes)
-            .unwrap_or_else(|_| "unknown".to_string());
+            .unwrap_or_else(|| "unknown".to_string());
         let _ = writeln_pipe_safe(
             stdout,
             &format!(
@@ -280,23 +451,68 @@ pub fn run_gc(
     }
 
     let store_before = dir_size_bytes(&paths.store_dir());
-    let status = Command::new(&current_exe)
+    let entries_before = count_dir_entries(&paths.store_dir());
+    let output = Command::new(&current_exe)
         .args(["nix", "store", "gc"])
         .stdin(Stdio::null())
-        .stdout(Stdio::inherit())
-        .stderr(Stdio::inherit())
-        .status()
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
         .map_err(|e| {
             NixiError::general("failed to run 'nix store gc'").with_detail(e.to_string())
         })?;
-    if !status.success() {
-        return Ok(exit_status_to_u8(status));
+    let stderr_raw = String::from_utf8_lossy(&output.stderr);
+    let (filtered_err, swept_err) = filter_gc_temproot_lines(&stderr_raw, args.verbose);
+    let stdout_raw = String::from_utf8_lossy(&output.stdout);
+    let (filtered_out, swept_out) = filter_gc_temproot_lines(&stdout_raw, args.verbose);
+    let swept_temproots = swept_err + swept_out;
+
+    if !output.status.success() {
+        if !filtered_err.is_empty() {
+            let _ = stderr.write_all(filtered_err.as_bytes());
+        }
+        return Ok(exit_status_to_u8(output.status));
     }
+
     let store_after = dir_size_bytes(&paths.store_dir());
+    let entries_after = count_dir_entries(&paths.store_dir());
     let freed = store_before.saturating_sub(store_after);
-    let free_str = disk_free_bytes(paths.root())
+    let reclaimed_paths = count_reclaimed_paths(
+        &filtered_out,
+        &filtered_err,
+        entries_before.saturating_sub(entries_after),
+    );
+    let free_bytes = disk_free_bytes(paths.root()).ok();
+
+    if args.json {
+        let report = GcReport {
+            dry_run: false,
+            reclaimed_bytes: freed,
+            reclaimed_paths,
+            pinned_roots: effective_keep,
+            stale_gcroots_removed: stale,
+            stale_temproots_swept: swept_temproots,
+            disk_free_bytes: free_bytes,
+        };
+        let _ = writeln_pipe_safe(stdout, &format_gc_json(&report));
+        return Ok(0);
+    }
+
+    if !filtered_out.is_empty() {
+        let _ = stdout.write_all(filtered_out.as_bytes());
+    }
+    if !filtered_err.is_empty() {
+        let _ = stderr.write_all(filtered_err.as_bytes());
+    }
+    if !args.verbose && swept_temproots > 0 {
+        let _ = writeln_pipe_safe(
+            stderr,
+            &format!("Swept {swept_temproots} stale temproot(s)."),
+        );
+    }
+    let free_str = free_bytes
         .map(format_bytes)
-        .unwrap_or_else(|_| "unknown".to_string());
+        .unwrap_or_else(|| "unknown".to_string());
     let _ = writeln_pipe_safe(
         stdout,
         &format!(
@@ -400,5 +616,59 @@ mod tests {
         assert_eq!(format_bytes(2048), "2.00 KiB");
         assert_eq!(format_bytes(5 * 1024 * 1024), "5.00 MiB");
         assert_eq!(format_bytes(3 * 1024 * 1024 * 1024), "3.00 GiB");
+    }
+
+    #[test]
+    fn collapses_stale_temproot_lines_unless_verbose() {
+        let mut raw = String::new();
+        for i in 0..205 {
+            raw.push_str(&format!(
+                "removing stale temporary roots file \"/nix/var/nix/temproots/{i}\"\n"
+            ));
+        }
+        raw.push_str("finding garbage collector roots...\n");
+        raw.push_str("warning: removing stale temporary roots file '/nix/var/nix/temproots/999'\n");
+
+        let (quiet_out, quiet_count) = filter_gc_temproot_lines(&raw, false);
+        assert_eq!(quiet_count, 206);
+        assert_eq!(quiet_out, "finding garbage collector roots...\n");
+
+        let (verbose_out, verbose_count) = filter_gc_temproot_lines(&raw, true);
+        assert_eq!(verbose_count, 206);
+        assert_eq!(verbose_out.lines().count(), 207);
+    }
+
+    #[test]
+    fn formats_gc_json_with_expected_fields() {
+        let report = GcReport {
+            dry_run: true,
+            reclaimed_bytes: 4096,
+            reclaimed_paths: 2,
+            pinned_roots: vec![".#ci".to_string(), ".#formal".to_string()],
+            stale_gcroots_removed: vec!["deadbeef0000-default".to_string()],
+            stale_temproots_swept: 200,
+            disk_free_bytes: Some(1_048_576),
+        };
+        let json = format_gc_json(&report);
+        assert!(json.contains("\"dry_run\": true"));
+        assert!(json.contains("\"reclaimed_bytes\": 4096"));
+        assert!(json.contains("\"reclaimed_paths\": 2"));
+        assert!(json.contains("\"pinned_roots\": [\".#ci\", \".#formal\"]"));
+        assert!(json.contains("\"stale_gcroots_removed\": [\"deadbeef0000-default\"]"));
+        assert!(json.contains("\"stale_temproots_swept\": 200"));
+        assert!(json.contains("\"disk_free_bytes\": 1048576"));
+    }
+
+    #[test]
+    fn counts_reclaimed_paths_from_nix_output_or_fallback() {
+        assert_eq!(
+            count_reclaimed_paths("", "deleting '/nix/store/a'\ndeleting '/nix/store/b'\n", 0),
+            2
+        );
+        assert_eq!(
+            count_reclaimed_paths("3 store paths deleted, 1.25 MiB freed\n", "", 0),
+            3
+        );
+        assert_eq!(count_reclaimed_paths("", "", 5), 5);
     }
 }
