@@ -23,13 +23,13 @@ use nixi_core::error::{NixiError, Result};
 use nixi_core::nixbase32::hex_encode;
 use nixi_platform::fs::is_pid_alive;
 use nixi_platform::network::{
-    HttpsGetError, PROXY_CONNECT_TIMEOUT, PROXY_IDLE_TIMEOUT, https_get_bytes, https_get_stream,
+    HttpsClient, HttpsGetError, PROXY_CONNECT_TIMEOUT, PROXY_IDLE_TIMEOUT,
 };
 use ring::rand::{SecureRandom, SystemRandom};
 use ruzstd::decoding::StreamingDecoder;
 
 use crate::nar::rewrite_nar_stream;
-use crate::narinfo::{SessionSigningKey, constant_time_eq, parse_narinfo};
+use crate::narinfo::{NarInfo, SessionSigningKey, constant_time_eq, parse_narinfo};
 
 const MAX_CONCURRENT_CONNS: usize = 16;
 const MAX_HTTP_HEADER_BYTES: usize = 16 * 1024;
@@ -50,6 +50,87 @@ pub struct RewriteProxyConfig {
     pub max_nar_bytes: u64,
 }
 
+#[derive(Clone)]
+struct StagedNar {
+    path: PathBuf,
+    rewritten_narinfo: Vec<u8>,
+}
+
+#[derive(Clone)]
+struct NarinfoResponse {
+    status: u16,
+    reason: &'static str,
+    body: Vec<u8>,
+    keep_alive: bool,
+}
+
+impl NarinfoResponse {
+    fn error(status: u16, reason: &'static str, body: &'static [u8], keep_alive: bool) -> Self {
+        Self {
+            status,
+            reason,
+            body: body.to_vec(),
+            keep_alive,
+        }
+    }
+}
+
+struct InFlightSlot {
+    outcome: Mutex<Option<NarinfoResponse>>,
+    #[cfg(test)]
+    waiters: std::sync::atomic::AtomicUsize,
+}
+
+impl InFlightSlot {
+    const fn new() -> Self {
+        Self {
+            outcome: Mutex::new(None),
+            #[cfg(test)]
+            waiters: std::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+}
+
+/// Ensures an in-flight per-hash marker is always removed and waiters are notified,
+/// even on early return or panic.
+struct InFlightGuard<'a> {
+    shared: &'a SharedState,
+    hash: String,
+    slot: Arc<InFlightSlot>,
+    finished: bool,
+}
+
+impl<'a> InFlightGuard<'a> {
+    fn finish(mut self, response: NarinfoResponse) {
+        if let Ok(mut outcome) = self.slot.outcome.lock() {
+            *outcome = Some(response);
+        }
+        self.clear_and_notify();
+        self.finished = true;
+    }
+
+    fn clear_and_notify(&self) {
+        let (lock, cv) = &self.shared.in_flight_nars;
+        if let Ok(mut map) = lock.lock() {
+            if map
+                .get(&self.hash)
+                .is_some_and(|existing| Arc::ptr_eq(existing, &self.slot))
+            {
+                map.remove(&self.hash);
+            }
+            cv.notify_all();
+        }
+    }
+}
+
+impl Drop for InFlightGuard<'_> {
+    fn drop(&mut self) {
+        if !self.finished {
+            self.clear_and_notify();
+        }
+    }
+}
+
 struct SharedState {
     token: String,
     target_prefix: [u8; 10],
@@ -59,9 +140,12 @@ struct SharedState {
     ca_bundle: Option<PathBuf>,
     max_nar_bytes: u64,
     signer: SessionSigningKey,
+    https_client: HttpsClient,
     shutdown: AtomicBool,
     seq: AtomicU64,
-    staged_nars: Mutex<HashMap<String, PathBuf>>,
+    staged_nars: Mutex<HashMap<String, StagedNar>>,
+    // Lock order whenever both are held: `in_flight_nars.0` before `staged_nars`.
+    in_flight_nars: (Mutex<HashMap<String, Arc<InFlightSlot>>>, Condvar),
     active_conns: (Mutex<usize>, Condvar),
 }
 
@@ -105,9 +189,11 @@ impl RewriteProxy {
             ca_bundle: config.ca_bundle,
             max_nar_bytes: config.max_nar_bytes,
             signer,
+            https_client: HttpsClient::new(),
             shutdown: AtomicBool::new(false),
             seq: AtomicU64::new(0),
             staged_nars: Mutex::new(HashMap::new()),
+            in_flight_nars: (Mutex::new(HashMap::new()), Condvar::new()),
             active_conns: (Mutex::new(0), Condvar::new()),
         });
 
@@ -154,14 +240,15 @@ impl RewriteProxy {
             return;
         }
         self.shared.active_conns.1.notify_all();
+        self.shared.in_flight_nars.1.notify_all();
         // Wake blocking `accept()` via loopback connect.
         let _ = TcpStream::connect_timeout(&self.addr, Duration::from_millis(100));
         if let Some(handle) = self.accept_thread.take() {
             let _ = handle.join();
         }
         if let Ok(mut map) = self.shared.staged_nars.lock() {
-            for (_, path) in map.drain() {
-                let _ = fs::remove_file(path);
+            for (_, staged) in map.drain() {
+                let _ = fs::remove_file(staged.path);
             }
         }
     }
@@ -407,6 +494,116 @@ fn dispatch_request(
 }
 
 fn handle_narinfo(hash: &str, is_head: bool, stream: &mut TcpStream, shared: &SharedState) -> bool {
+    if is_head {
+        return handle_narinfo_head(hash, stream, shared);
+    }
+
+    // Single-flight lookup/coordination for GET: return cached rewritten metadata immediately
+    // if already staged, or wait on an active fetch for the same hash.
+    let guard = {
+        let (lock, cv) = &shared.in_flight_nars;
+        let Ok(mut in_flight) = lock.lock() else {
+            let _ = write_simple_response(
+                stream,
+                502,
+                "Bad Gateway",
+                b"internal proxy lock error\n",
+                false,
+            );
+            return false;
+        };
+
+        let cached_narinfo = shared
+            .staged_nars
+            .lock()
+            .ok()
+            .and_then(|map| map.get(hash).map(|entry| entry.rewritten_narinfo.clone()));
+        if let Some(cached) = cached_narinfo {
+            drop(in_flight);
+            return write_simple_response(stream, 200, "OK", &cached, false).is_ok();
+        }
+
+        if let Some(existing_slot) = in_flight.get(hash).cloned() {
+            #[cfg(test)]
+            existing_slot.waiters.fetch_add(1, Ordering::Release);
+            while in_flight
+                .get(hash)
+                .is_some_and(|s| Arc::ptr_eq(s, &existing_slot))
+                && !shared.shutdown.load(Ordering::Acquire)
+            {
+                let Ok(wait_res) = cv.wait_timeout(in_flight, SOCKET_POLL_SLICE) else {
+                    return false;
+                };
+                in_flight = wait_res.0;
+            }
+            drop(in_flight);
+
+            if shared.shutdown.load(Ordering::Acquire) {
+                return false;
+            }
+
+            let outcome = existing_slot
+                .outcome
+                .lock()
+                .ok()
+                .and_then(|guard| guard.clone());
+            return match outcome {
+                Some(resp) => write_narinfo_response(stream, &resp, false),
+                None => {
+                    let _ = write_simple_response(
+                        stream,
+                        502,
+                        "Bad Gateway",
+                        b"upstream NAR staging failed\n",
+                        false,
+                    );
+                    false
+                }
+            };
+        }
+
+        let slot = Arc::new(InFlightSlot::new());
+        in_flight.insert(hash.to_string(), Arc::clone(&slot));
+        drop(in_flight);
+        InFlightGuard {
+            shared,
+            hash: hash.to_string(),
+            slot,
+            finished: false,
+        }
+    };
+
+    let resp = fetch_and_stage_nar(hash, shared);
+    guard.finish(resp.clone());
+    write_narinfo_response(stream, &resp, false)
+}
+
+fn handle_narinfo_head(hash: &str, stream: &mut TcpStream, shared: &SharedState) -> bool {
+    // Fast path: if already staged, return cached rewritten .narinfo length without hitting upstream.
+    let cached_len = shared
+        .staged_nars
+        .lock()
+        .ok()
+        .and_then(|map| map.get(hash).map(|entry| entry.rewritten_narinfo.len()));
+    if let Some(len) = cached_len {
+        return write_response_headers(stream, 200, "OK", len)
+            .and_then(|()| stream.flush())
+            .is_ok();
+    }
+
+    // Otherwise fetch and cryptographically verify only the upstream .narinfo (no NAR download).
+    match fetch_and_verify_upstream_narinfo(hash, shared) {
+        Ok((_, raw_text, _)) => write_response_headers(stream, 200, "OK", raw_text.len())
+            .and_then(|()| stream.flush())
+            .is_ok(),
+        Err(err_resp) => write_narinfo_response(stream, &err_resp, true),
+    }
+}
+
+fn fetch_and_verify_upstream_narinfo(
+    hash: &str,
+    shared: &SharedState,
+) -> std::result::Result<(String, String, NarInfo), NarinfoResponse> {
     let mut saw_timeout = false;
     let mut saw_upstream_error = false;
 
@@ -417,7 +614,7 @@ fn handle_narinfo(hash: &str, is_head: bool, stream: &mut TcpStream, shared: &Sh
             continue;
         }
         let narinfo_url = format!("{base}/{hash}.narinfo");
-        let raw_bytes = match https_get_bytes(
+        let raw_bytes = match shared.https_client.get_bytes(
             &narinfo_url,
             shared.ca_bundle.as_deref(),
             PROXY_CONNECT_TIMEOUT,
@@ -437,171 +634,181 @@ fn handle_narinfo(hash: &str, is_head: bool, stream: &mut TcpStream, shared: &Sh
         };
 
         let Ok(raw_text) = String::from_utf8(raw_bytes) else {
-            let _ = write_simple_response(
-                stream,
+            return Err(NarinfoResponse::error(
                 502,
                 "Bad Gateway",
                 b"invalid utf8 narinfo\n",
-                is_head,
-            );
-            return false;
+                false,
+            ));
         };
         let Ok(info) = parse_narinfo(&raw_text) else {
-            let _ =
-                write_simple_response(stream, 502, "Bad Gateway", b"invalid narinfo\n", is_head);
-            return false;
+            return Err(NarinfoResponse::error(
+                502,
+                "Bad Gateway",
+                b"invalid narinfo\n",
+                false,
+            ));
         };
 
-        // 1. Verify upstream Ed25519 signature BEFORE fetching/rewriting NAR.
+        // 1. Verify upstream Ed25519 signature BEFORE fetching/rewriting NAR or returning 200.
         if info.verify_signature(&shared.trusted_public_keys).is_err() {
-            let _ = write_simple_response(
-                stream,
+            return Err(NarinfoResponse::error(
                 502,
                 "Bad Gateway",
                 b"upstream narinfo signature verification failed\n",
-                is_head,
-            );
-            return false;
+                false,
+            ));
         }
 
-        // 2. Fetch, decompress, rewrite, and hash upstream NAR into a staged temp file.
-        let nar_url = if info.url.starts_with("https://") {
-            info.url.clone()
-        } else {
-            format!("{base}/{}", info.url.trim_start_matches('/'))
-        };
+        return Ok((base.to_string(), raw_text, info));
+    }
 
-        let resp_stream = match https_get_stream(
-            &nar_url,
-            shared.ca_bundle.as_deref(),
-            PROXY_CONNECT_TIMEOUT,
-            PROXY_IDLE_TIMEOUT,
-        ) {
-            Ok(s) => s,
-            Err(HttpsGetError::Timeout(_)) => {
-                let _ = write_simple_response(
-                    stream,
-                    504,
-                    "Gateway Timeout",
-                    b"upstream NAR timed out\n",
-                    is_head,
-                );
-                return false;
-            }
-            Err(_) => {
-                let _ = write_simple_response(
-                    stream,
-                    502,
-                    "Bad Gateway",
-                    b"upstream NAR fetch failed\n",
-                    is_head,
-                );
-                return false;
-            }
-        };
+    if saw_timeout {
+        Err(NarinfoResponse::error(
+            504,
+            "Gateway Timeout",
+            b"upstream timed out\n",
+            false,
+        ))
+    } else if saw_upstream_error {
+        Err(NarinfoResponse::error(
+            502,
+            "Bad Gateway",
+            b"upstream cache error\n",
+            false,
+        ))
+    } else {
+        Err(NarinfoResponse::error(
+            404,
+            "Not Found",
+            b"not found\n",
+            true,
+        ))
+    }
+}
 
-        let seq = shared.seq.fetch_add(1, Ordering::Relaxed);
-        let staged_path = shared
-            .staging_dir
-            .join(format!("{STAGED_PREFIX}{}-{seq}", std::process::id()));
+fn fetch_and_stage_nar(hash: &str, shared: &SharedState) -> NarinfoResponse {
+    let (base, _, info) = match fetch_and_verify_upstream_narinfo(hash, shared) {
+        Ok(verified) => verified,
+        Err(err_resp) => return err_resp,
+    };
 
-        let staged_file = match OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&staged_path)
-        {
-            Ok(f) => f,
-            Err(_) => {
-                let _ = write_simple_response(
-                    stream,
-                    502,
-                    "Bad Gateway",
-                    b"failed to stage rewritten NAR\n",
-                    is_head,
-                );
-                return false;
-            }
-        };
+    // 2. Fetch, decompress, rewrite, and hash upstream NAR into a staged temp file.
+    let nar_url = if info.url.starts_with("https://") {
+        info.url.clone()
+    } else {
+        format!("{base}/{}", info.url.trim_start_matches('/'))
+    };
 
-        let writer = BufWriter::new(staged_file);
-        let rewrite_res = decompress_and_rewrite(
-            resp_stream,
-            &info.compression,
-            writer,
-            &shared.target_prefix,
-            shared.max_nar_bytes,
-        );
-
-        let stats = match rewrite_res {
-            Ok(s) => s,
-            Err(_) => {
-                let _ = fs::remove_file(&staged_path);
-                let _ = write_simple_response(
-                    stream,
-                    502,
-                    "Bad Gateway",
-                    b"NAR decompression or rewrite failed\n",
-                    is_head,
-                );
-                return false;
-            }
-        };
-
-        // 3. Verify pre-rewrite NarHash & NarSize against the signed upstream narinfo.
-        if info
-            .verify_nar_hash(&stats.orig_sha256, stats.orig_size)
-            .is_err()
-        {
-            let _ = fs::remove_file(&staged_path);
-            let _ = write_simple_response(
-                stream,
+    let resp_stream = match shared.https_client.get_stream(
+        &nar_url,
+        shared.ca_bundle.as_deref(),
+        PROXY_CONNECT_TIMEOUT,
+        PROXY_IDLE_TIMEOUT,
+    ) {
+        Ok(s) => s,
+        Err(HttpsGetError::Timeout(_)) => {
+            return NarinfoResponse::error(
+                504,
+                "Gateway Timeout",
+                b"upstream NAR timed out\n",
+                false,
+            );
+        }
+        Err(_) => {
+            return NarinfoResponse::error(
                 502,
                 "Bad Gateway",
-                b"upstream NAR hash mismatch\n",
-                is_head,
+                b"upstream NAR fetch failed\n",
+                false,
             );
-            return false;
         }
+    };
 
-        // 4. Register staged NAR and return freshly signed rewritten narinfo.
-        if let Ok(mut map) = shared.staged_nars.lock()
-            && let Some(prev) = map.insert(hash.to_string(), staged_path)
-        {
-            let _ = fs::remove_file(prev);
+    let seq = shared.seq.fetch_add(1, Ordering::Relaxed);
+    let staged_path = shared
+        .staging_dir
+        .join(format!("{STAGED_PREFIX}{}-{seq}", std::process::id()));
+
+    let staged_file = match OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&staged_path)
+    {
+        Ok(f) => f,
+        Err(_) => {
+            return NarinfoResponse::error(
+                502,
+                "Bad Gateway",
+                b"failed to stage rewritten NAR\n",
+                false,
+            );
         }
+    };
 
-        let rewritten = info.render_rewritten(
+    let writer = BufWriter::new(staged_file);
+    let rewrite_res = decompress_and_rewrite(
+        resp_stream,
+        &info.compression,
+        writer,
+        &shared.target_prefix,
+        shared.max_nar_bytes,
+    );
+
+    let stats = match rewrite_res {
+        Ok(s) => s,
+        Err(_) => {
+            let _ = fs::remove_file(&staged_path);
+            return NarinfoResponse::error(
+                502,
+                "Bad Gateway",
+                b"NAR decompression or rewrite failed\n",
+                false,
+            );
+        }
+    };
+
+    // 3. Verify pre-rewrite NarHash & NarSize against the signed upstream narinfo.
+    if info
+        .verify_nar_hash(&stats.orig_sha256, stats.orig_size)
+        .is_err()
+    {
+        let _ = fs::remove_file(&staged_path);
+        return NarinfoResponse::error(502, "Bad Gateway", b"upstream NAR hash mismatch\n", false);
+    }
+
+    // 4. Render freshly signed rewritten narinfo and register staged NAR + metadata.
+    let rewritten = info
+        .render_rewritten(
             hash,
             &stats.rewritten_sha256,
             stats.rewritten_size,
             &shared.signer,
-        );
-        return write_simple_response(stream, 200, "OK", rewritten.as_bytes(), is_head).is_ok();
+        )
+        .into_bytes();
+
+    let staged_entry = StagedNar {
+        path: staged_path,
+        rewritten_narinfo: rewritten.clone(),
+    };
+    if let Ok(mut map) = shared.staged_nars.lock()
+        && let Some(prev) = map.insert(hash.to_string(), staged_entry)
+    {
+        let _ = fs::remove_file(prev.path);
     }
 
-    if saw_timeout {
-        let _ = write_simple_response(
-            stream,
-            504,
-            "Gateway Timeout",
-            b"upstream timed out\n",
-            is_head,
-        );
-        false
-    } else if saw_upstream_error {
-        let _ = write_simple_response(
-            stream,
-            502,
-            "Bad Gateway",
-            b"upstream cache error\n",
-            is_head,
-        );
-        false
-    } else {
-        let _ = write_simple_response(stream, 404, "Not Found", b"not found\n", is_head);
-        true
+    NarinfoResponse {
+        status: 200,
+        reason: "OK",
+        body: rewritten,
+        keep_alive: true,
     }
+}
+
+fn write_narinfo_response(stream: &mut TcpStream, resp: &NarinfoResponse, is_head: bool) -> bool {
+    let ok = write_simple_response(stream, resp.status, resp.reason, &resp.body, is_head).is_ok();
+    ok && resp.keep_alive
 }
 
 fn decompress_and_rewrite<R: Read, W: Write>(
@@ -643,9 +850,9 @@ fn handle_staged_nar(
             return false;
         };
         if is_head {
-            map.get(hash).cloned()
+            map.get(hash).map(|entry| entry.path.clone())
         } else {
-            map.remove(hash)
+            map.remove(hash).map(|entry| entry.path)
         }
     };
 
@@ -675,6 +882,18 @@ fn handle_staged_nar(
     res.is_ok()
 }
 
+fn write_response_headers(
+    stream: &mut TcpStream,
+    status: u16,
+    reason: &str,
+    content_length: usize,
+) -> std::io::Result<()> {
+    let header = format!(
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: text/plain\r\nContent-Length: {content_length}\r\nConnection: keep-alive\r\n\r\n"
+    );
+    stream.write_all(header.as_bytes())
+}
+
 fn write_simple_response(
     stream: &mut TcpStream,
     status: u16,
@@ -682,11 +901,7 @@ fn write_simple_response(
     body: &[u8],
     is_head: bool,
 ) -> std::io::Result<()> {
-    let header = format!(
-        "HTTP/1.1 {status} {reason}\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n",
-        body.len()
-    );
-    stream.write_all(header.as_bytes())?;
+    write_response_headers(stream, status, reason, body.len())?;
     if !is_head {
         stream.write_all(body)?;
     }
@@ -700,6 +915,7 @@ fn is_valid_store_hash(s: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
+    use std::sync::atomic::AtomicUsize;
 
     use nixi_core::nixbase32::encode_nixbase32;
     use rcgen::{CertificateParams, DnType, KeyPair, SanType};
@@ -710,16 +926,28 @@ mod tests {
     use super::*;
     use crate::nar::NarBuilder;
 
+    type NarRequestHook = Arc<dyn Fn(&str) + Send + Sync>;
+
     struct MockHttpsCache {
         port: u16,
         ca_path: PathBuf,
         _dir: tempfile::TempDir,
         stop: Arc<AtomicBool>,
+        narinfo_requests: Arc<AtomicUsize>,
+        nar_requests: Arc<AtomicUsize>,
+        bytes_sent: Arc<AtomicU64>,
         handle: Option<JoinHandle<()>>,
     }
 
     impl MockHttpsCache {
         fn start(routes: HashMap<String, Vec<u8>>) -> Self {
+            Self::start_with_hook(routes, None)
+        }
+
+        fn start_with_hook(
+            routes: HashMap<String, Vec<u8>>,
+            on_nar_request: Option<NarRequestHook>,
+        ) -> Self {
             let dir = tempfile::tempdir().unwrap();
             let mut params = CertificateParams::default();
             params
@@ -748,38 +976,72 @@ mod tests {
             let port = listener.local_addr().unwrap().port();
             let stop = Arc::new(AtomicBool::new(false));
             let stop_bg = Arc::clone(&stop);
+            let narinfo_requests = Arc::new(AtomicUsize::new(0));
+            let nar_requests = Arc::new(AtomicUsize::new(0));
+            let bytes_sent = Arc::new(AtomicU64::new(0));
+            let narinfo_bg = Arc::clone(&narinfo_requests);
+            let nar_bg = Arc::clone(&nar_requests);
+            let bytes_bg = Arc::clone(&bytes_sent);
+            let routes = Arc::new(routes);
+
             let handle = thread::spawn(move || {
+                let mut workers: Vec<JoinHandle<()>> = Vec::new();
                 for stream in listener.incoming().flatten() {
                     if stop_bg.load(Ordering::Acquire) {
                         break;
                     }
-                    let Ok(conn) = rustls::ServerConnection::new(Arc::clone(&server_cfg)) else {
-                        continue;
-                    };
-                    let mut tls = rustls::StreamOwned::new(conn, stream);
-                    let mut buf = [0u8; 4096];
-                    let Ok(n) = tls.read(&mut buf) else {
-                        continue;
-                    };
-                    let req = String::from_utf8_lossy(&buf[..n]);
-                    let path = req
-                        .lines()
-                        .next()
-                        .and_then(|l| l.split_whitespace().nth(1))
-                        .unwrap_or("/");
-                    if let Some(body) = routes.get(path) {
-                        let resp = format!(
-                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                            body.len()
-                        );
-                        let _ = tls.write_all(resp.as_bytes());
-                        let _ = tls.write_all(body);
-                    } else {
-                        let _ = tls.write_all(
-                            b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-                        );
-                    }
-                    let _ = tls.flush();
+                    workers.retain(|h| !h.is_finished());
+                    let server_cfg = Arc::clone(&server_cfg);
+                    let routes = Arc::clone(&routes);
+                    let narinfo_bg = Arc::clone(&narinfo_bg);
+                    let nar_bg = Arc::clone(&nar_bg);
+                    let bytes_bg = Arc::clone(&bytes_bg);
+                    let hook = on_nar_request.clone();
+                    workers.push(thread::spawn(move || {
+                        let Ok(conn) = rustls::ServerConnection::new(server_cfg) else {
+                            return;
+                        };
+                        let mut tls = rustls::StreamOwned::new(conn, stream);
+                        let mut buf = [0u8; 4096];
+                        let Ok(n) = tls.read(&mut buf) else {
+                            return;
+                        };
+                        let req = String::from_utf8_lossy(&buf[..n]);
+                        let path = req
+                            .lines()
+                            .next()
+                            .and_then(|l| l.split_whitespace().nth(1))
+                            .unwrap_or("/")
+                            .to_string();
+                        if path.ends_with(".narinfo") {
+                            narinfo_bg.fetch_add(1, Ordering::Relaxed);
+                        } else if path.starts_with("/nar/") {
+                            nar_bg.fetch_add(1, Ordering::Relaxed);
+                            if let Some(ref h) = hook {
+                                h(&path);
+                            }
+                        }
+                        if let Some(body) = routes.get(&path) {
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                body.len()
+                            );
+                            let _ = tls.write_all(resp.as_bytes());
+                            let _ = tls.write_all(body);
+                            bytes_bg.fetch_add(
+                                (resp.len() + body.len()) as u64,
+                                Ordering::Relaxed,
+                            );
+                        } else {
+                            let resp = b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                            let _ = tls.write_all(resp);
+                            bytes_bg.fetch_add(resp.len() as u64, Ordering::Relaxed);
+                        }
+                        let _ = tls.flush();
+                    }));
+                }
+                for w in workers {
+                    let _ = w.join();
                 }
             });
 
@@ -788,8 +1050,29 @@ mod tests {
                 ca_path,
                 _dir: dir,
                 stop,
+                narinfo_requests,
+                nar_requests,
+                bytes_sent,
                 handle: Some(handle),
             }
+        }
+
+        fn narinfo_requests(&self) -> usize {
+            self.narinfo_requests.load(Ordering::Relaxed)
+        }
+
+        fn nar_requests(&self) -> usize {
+            self.nar_requests.load(Ordering::Relaxed)
+        }
+
+        fn bytes_sent(&self) -> u64 {
+            self.bytes_sent.load(Ordering::Relaxed)
+        }
+
+        fn reset_metrics(&self) {
+            self.narinfo_requests.store(0, Ordering::Relaxed);
+            self.nar_requests.store(0, Ordering::Relaxed);
+            self.bytes_sent.store(0, Ordering::Relaxed);
         }
     }
 
@@ -803,14 +1086,15 @@ mod tests {
         }
     }
 
-    fn http_get_local(port: u16, path: &str) -> (u16, Vec<u8>) {
+    fn http_request_local(method: &str, port: u16, path: &str) -> (u16, String, Vec<u8>) {
         let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
-        let req = format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+        let req =
+            format!("{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
         s.write_all(req.as_bytes()).unwrap();
         let mut raw = Vec::new();
         s.read_to_end(&mut raw).unwrap();
         let sep = raw.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
-        let head = String::from_utf8_lossy(&raw[..sep]);
+        let head = String::from_utf8_lossy(&raw[..sep]).to_string();
         let status = head
             .lines()
             .next()
@@ -820,7 +1104,59 @@ mod tests {
             .unwrap()
             .parse::<u16>()
             .unwrap();
-        (status, raw[sep + 4..].to_vec())
+        (status, head, raw[sep + 4..].to_vec())
+    }
+
+    fn http_get_local(port: u16, path: &str) -> (u16, Vec<u8>) {
+        let (status, _, body) = http_request_local("GET", port, path);
+        (status, body)
+    }
+
+    fn http_head_local(port: u16, path: &str) -> (u16, String, Vec<u8>) {
+        http_request_local("HEAD", port, path)
+    }
+
+    fn parse_content_length(headers: &str) -> Option<usize> {
+        headers.lines().find_map(|line| {
+            let (k, v) = line.split_once(':')?;
+            if k.trim().eq_ignore_ascii_case("content-length") {
+                v.trim().parse::<usize>().ok()
+            } else {
+                None
+            }
+        })
+    }
+
+    fn list_staging_files(dir: &Path) -> Vec<PathBuf> {
+        fs::read_dir(dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .collect()
+    }
+
+    fn build_signed_package(
+        upstream_key: &SessionSigningKey,
+        hash: &str,
+        name: &str,
+        payload: &[u8],
+    ) -> (Vec<u8>, Vec<u8>) {
+        let nar = NarBuilder::single_regular(true, payload);
+        let digest: [u8; 32] = Sha256::digest(&nar).into();
+        let nar_hash_str = format!("sha256:{}", encode_nixbase32(&digest));
+        let store_path = format!("/nix/store/{hash}-{name}");
+        let fp = format!("1;{store_path};{nar_hash_str};{};", nar.len());
+        let sig = upstream_key.sign_fingerprint(&fp);
+        let narinfo = format!(
+            "StorePath: {store_path}\n\
+             URL: nar/{hash}.nar\n\
+             Compression: none\n\
+             NarHash: {nar_hash_str}\n\
+             NarSize: {}\n\
+             Sig: {sig}\n",
+            nar.len()
+        );
+        (narinfo.into_bytes(), nar)
     }
 
     #[test]
@@ -942,5 +1278,680 @@ mod tests {
         // Tampered NAR body -> 502
         let (st, _) = http_get_local(proxy.port(), &format!("/{token}/{bad_nar_hash}.narinfo"));
         assert_eq!(st, 502);
+    }
+
+    struct CountingMockHttpsCache {
+        port: u16,
+        ca_path: PathBuf,
+        _dir: tempfile::TempDir,
+        handshakes: Arc<std::sync::atomic::AtomicUsize>,
+        stop: Arc<AtomicBool>,
+        handle: Option<JoinHandle<()>>,
+    }
+
+    impl CountingMockHttpsCache {
+        fn start(routes: HashMap<String, Vec<u8>>, keep_alive: bool) -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let mut params = CertificateParams::default();
+            params
+                .distinguished_name
+                .push(DnType::CommonName, "127.0.0.1");
+            params.subject_alt_names = vec![SanType::IpAddress("127.0.0.1".parse().unwrap())];
+            let key = KeyPair::generate().unwrap();
+            let cert = params.self_signed(&key).unwrap();
+            let ca_path = dir.path().join("ca.pem");
+            fs::write(&ca_path, cert.pem()).unwrap();
+
+            let cert_der = CertificateDer::from(cert.der().to_vec());
+            let key_der = PrivateKeyDer::from_pem_slice(key.serialize_pem().as_bytes()).unwrap();
+            #[allow(deprecated)]
+            let provider = Arc::new(rustls::crypto::ring::default_provider());
+            let server_cfg = Arc::new(
+                ServerConfig::builder_with_provider(provider)
+                    .with_safe_default_protocol_versions()
+                    .unwrap()
+                    .with_no_client_auth()
+                    .with_single_cert(vec![cert_der], key_der)
+                    .unwrap(),
+            );
+
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let handshakes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let stop = Arc::new(AtomicBool::new(false));
+            let hs_bg = Arc::clone(&handshakes);
+            let stop_bg = Arc::clone(&stop);
+            let routes = Arc::new(routes);
+
+            let handle = thread::spawn(move || {
+                let mut workers = Vec::new();
+                for stream in listener.incoming().flatten() {
+                    if stop_bg.load(Ordering::Acquire) {
+                        break;
+                    }
+                    hs_bg.fetch_add(1, Ordering::AcqRel);
+                    let cfg = Arc::clone(&server_cfg);
+                    let r = Arc::clone(&routes);
+                    let s_bg = Arc::clone(&stop_bg);
+                    workers.push(thread::spawn(move || {
+                        let _ = stream.set_nodelay(true);
+                        let _ = stream.set_read_timeout(Some(Duration::from_millis(50)));
+                        let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+                        let Ok(conn) = rustls::ServerConnection::new(cfg) else {
+                            return;
+                        };
+                        let mut tls = rustls::StreamOwned::new(conn, stream);
+                        loop {
+                            if s_bg.load(Ordering::Acquire) {
+                                break;
+                            }
+                            let mut raw = Vec::new();
+                            let mut b = [0u8; 1];
+                            let mut got_headers = false;
+                            loop {
+                                if s_bg.load(Ordering::Acquire) {
+                                    break;
+                                }
+                                match tls.read(&mut b) {
+                                    Ok(0) => break,
+                                    Ok(_) => {
+                                        raw.push(b[0]);
+                                        if raw.ends_with(b"\r\n\r\n") {
+                                            got_headers = true;
+                                            break;
+                                        }
+                                    }
+                                    Err(e)
+                                        if e.kind() == std::io::ErrorKind::WouldBlock
+                                            || e.kind() == std::io::ErrorKind::TimedOut =>
+                                    {
+                                        continue;
+                                    }
+                                    Err(_) => break,
+                                }
+                            }
+                            if !got_headers {
+                                break;
+                            }
+                            let req = String::from_utf8_lossy(&raw);
+                            let path = req
+                                .lines()
+                                .next()
+                                .and_then(|l| l.split_whitespace().nth(1))
+                                .unwrap_or("/");
+                            let conn_hdr = if keep_alive { "keep-alive" } else { "close" };
+                            if let Some(body) = r.get(path) {
+                                let mut resp = format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: {conn_hdr}\r\n\r\n",
+                                    body.len()
+                                )
+                                .into_bytes();
+                                resp.extend_from_slice(body);
+                                let _ = tls.write_all(&resp);
+                            } else {
+                                let resp = format!(
+                                    "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: {conn_hdr}\r\n\r\n"
+                                );
+                                let _ = tls.write_all(resp.as_bytes());
+                            }
+                            let _ = tls.flush();
+                            if !keep_alive {
+                                break;
+                            }
+                        }
+                    }));
+                }
+                for w in workers {
+                    let _ = w.join();
+                }
+            });
+
+            Self {
+                port,
+                ca_path,
+                _dir: dir,
+                handshakes,
+                stop,
+                handle: Some(handle),
+            }
+        }
+
+        fn handshake_count(&self) -> usize {
+            self.handshakes.load(Ordering::Acquire)
+        }
+    }
+
+    impl Drop for CountingMockHttpsCache {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::Release);
+            let _ = TcpStream::connect(("127.0.0.1", self.port));
+            if let Some(h) = self.handle.take() {
+                let _ = h.join();
+            }
+        }
+    }
+
+    #[test]
+    fn multi_path_rewrite_substitution_reuses_pooled_tls_connections() {
+        const NUM_PATHS: usize = 24;
+        const WORKERS: usize = 4;
+
+        let upstream_key = SessionSigningKey::generate().unwrap();
+        let mut routes = HashMap::new();
+        let mut hashes = Vec::with_capacity(NUM_PATHS);
+
+        for i in 0..NUM_PATHS {
+            let hash = format!("{i:032x}");
+            let payload = format!("#!/nix/store/{hash}-tool-{i}\n");
+            let nar = NarBuilder::single_regular(true, payload.as_bytes());
+            let digest: [u8; 32] = Sha256::digest(&nar).into();
+            let nar_hash_str = format!("sha256:{}", encode_nixbase32(&digest));
+            let store_path = format!("/nix/store/{hash}-tool-{i}");
+            let fp = format!("1;{store_path};{nar_hash_str};{};", nar.len());
+            let sig = upstream_key.sign_fingerprint(&fp);
+            let narinfo = format!(
+                "StorePath: {store_path}\n\
+                 URL: nar/{hash}.nar\n\
+                 Compression: none\n\
+                 NarHash: {nar_hash_str}\n\
+                 NarSize: {}\n\
+                 Sig: {sig}\n",
+                nar.len()
+            );
+            routes.insert(format!("/{hash}.narinfo"), narinfo.into_bytes());
+            routes.insert(format!("/nar/{hash}.nar"), nar);
+            hashes.push(hash);
+        }
+
+        let run_workload = |keep_alive: bool| -> (usize, Duration) {
+            let cache = CountingMockHttpsCache::start(routes.clone(), keep_alive);
+            let stage = tempfile::tempdir().unwrap();
+            let proxy = RewriteProxy::start(RewriteProxyConfig {
+                target_prefix: *b"/tmp/nPool",
+                staging_dir: stage.path().to_path_buf(),
+                upstreams: vec![format!("https://127.0.0.1:{}", cache.port)],
+                trusted_public_keys: vec![upstream_key.trusted_public_key().to_string()],
+                ca_bundle: Some(cache.ca_path.clone()),
+                max_nar_bytes: DEFAULT_MAX_NAR_BYTES,
+            })
+            .unwrap();
+
+            let token = proxy
+                .substituter_url()
+                .rsplit('/')
+                .next()
+                .unwrap()
+                .to_string();
+            let proxy_port = proxy.port();
+            let start = Instant::now();
+
+            let chunk_size = NUM_PATHS / WORKERS;
+            let mut handles = Vec::with_capacity(WORKERS);
+            for w in 0..WORKERS {
+                let slice = hashes[w * chunk_size..(w + 1) * chunk_size].to_vec();
+                let tok = token.clone();
+                handles.push(thread::spawn(move || {
+                    for h in slice {
+                        let (st, _) = http_get_local(proxy_port, &format!("/{tok}/{h}.narinfo"));
+                        assert_eq!(st, 200);
+                        let (st, nar_body) =
+                            http_get_local(proxy_port, &format!("/{tok}/nar/{h}.nar"));
+                        assert_eq!(st, 200);
+                        assert!(nar_body.windows(10).any(|win| win == b"/tmp/nPool"));
+                    }
+                }));
+            }
+            for h in handles {
+                h.join().unwrap();
+            }
+
+            let elapsed = start.elapsed();
+            let hs = cache.handshake_count();
+            (hs, elapsed)
+        };
+
+        let (unpooled_hs, unpooled_elapsed) = run_workload(false);
+        let (pooled_hs, pooled_elapsed) = run_workload(true);
+
+        eprintln!(
+            "rewrite substitution ({NUM_PATHS} paths, {WORKERS} workers): \
+             unpooled={unpooled_hs} handshakes in {unpooled_elapsed:?}, \
+             pooled={pooled_hs} handshakes in {pooled_elapsed:?}"
+        );
+
+        assert_eq!(
+            unpooled_hs,
+            NUM_PATHS * 2,
+            "unpooled Connection: close baseline should perform 2N handshakes"
+        );
+        assert!(
+            pooled_hs <= WORKERS,
+            "pooled keep-alive should perform at most active worker concurrency ({WORKERS} <= {MAX_CONCURRENT_CONNS}) handshakes, got {pooled_hs}"
+        );
+    }
+
+    #[test]
+    fn head_narinfo_short_circuits_without_nar_download_or_staging() {
+        let upstream_key = SessionSigningKey::generate().unwrap();
+        let hash = "33333333333333333333333333333333";
+        let bad_sig_hash = "44444444444444444444444444444444";
+        let missing_hash = "55555555555555555555555555555555";
+
+        let (valid_narinfo, valid_nar) = build_signed_package(
+            &upstream_key,
+            hash,
+            "head-pkg",
+            b"#!/nix/store/33333333333333333333333333333333-sh\n",
+        );
+        let bad_sig_narinfo = format!(
+            "StorePath: /nix/store/{bad_sig_hash}-evil\n\
+             URL: nar/{bad_sig_hash}.nar\n\
+             Compression: none\n\
+             NarHash: sha256:{}\n\
+             NarSize: {}\n\
+             Sig: nixi-rewrite-1:{}\n",
+            encode_nixbase32(&[0u8; 32]),
+            valid_nar.len(),
+            nixi_core::nixbase32::base64_encode(&[0u8; 64])
+        );
+
+        let mut routes = HashMap::new();
+        routes.insert(format!("/{hash}.narinfo"), valid_narinfo);
+        routes.insert(format!("/nar/{hash}.nar"), valid_nar);
+        routes.insert(
+            format!("/{bad_sig_hash}.narinfo"),
+            bad_sig_narinfo.into_bytes(),
+        );
+
+        let cache = MockHttpsCache::start(routes);
+        let stage = tempfile::tempdir().unwrap();
+        let proxy = RewriteProxy::start(RewriteProxyConfig {
+            target_prefix: *b"/tmp/nAbCd",
+            staging_dir: stage.path().to_path_buf(),
+            upstreams: vec![format!("https://127.0.0.1:{}", cache.port)],
+            trusted_public_keys: vec![upstream_key.trusted_public_key().to_string()],
+            ca_bundle: Some(cache.ca_path.clone()),
+            max_nar_bytes: DEFAULT_MAX_NAR_BYTES,
+        })
+        .unwrap();
+
+        let token = proxy
+            .substituter_url()
+            .rsplit('/')
+            .next()
+            .unwrap()
+            .to_string();
+
+        // Validly signed upstream .narinfo -> HEAD returns 200 with no body, 0 NAR fetches, empty staging_dir.
+        let (st, _, body) = http_head_local(proxy.port(), &format!("/{token}/{hash}.narinfo"));
+        assert_eq!(st, 200);
+        assert!(body.is_empty());
+        assert_eq!(cache.narinfo_requests(), 1);
+        assert_eq!(cache.nar_requests(), 0);
+        assert!(list_staging_files(stage.path()).is_empty());
+
+        // Bad signature -> HEAD returns 502 with 0 NAR fetches and empty staging_dir.
+        let (st, _, body) =
+            http_head_local(proxy.port(), &format!("/{token}/{bad_sig_hash}.narinfo"));
+        assert_eq!(st, 502);
+        assert!(body.is_empty());
+        assert_eq!(cache.nar_requests(), 0);
+        assert!(list_staging_files(stage.path()).is_empty());
+
+        // Missing hash -> HEAD returns 404 with 0 NAR fetches and empty staging_dir.
+        let (st, _, body) =
+            http_head_local(proxy.port(), &format!("/{token}/{missing_hash}.narinfo"));
+        assert_eq!(st, 404);
+        assert!(body.is_empty());
+        assert_eq!(cache.nar_requests(), 0);
+        assert!(list_staging_files(stage.path()).is_empty());
+
+        // Now stage via GET, then issue HEAD again: must hit staged_nars cache (0 new upstream requests)
+        // and return the cached rewritten .narinfo length.
+        let (st, get_body) = http_get_local(proxy.port(), &format!("/{token}/{hash}.narinfo"));
+        assert_eq!(st, 200);
+        let narinfo_reqs_after_get = cache.narinfo_requests();
+        let nar_reqs_after_get = cache.nar_requests();
+        assert_eq!(nar_reqs_after_get, 1);
+
+        let (st, head_headers, head_body) =
+            http_head_local(proxy.port(), &format!("/{token}/{hash}.narinfo"));
+        assert_eq!(st, 200);
+        assert!(head_body.is_empty());
+        assert_eq!(parse_content_length(&head_headers), Some(get_body.len()));
+        assert_eq!(cache.narinfo_requests(), narinfo_reqs_after_get);
+        assert_eq!(cache.nar_requests(), nar_reqs_after_get);
+    }
+
+    #[test]
+    fn repeat_get_narinfo_serves_cached_metadata_without_refetching_or_overwriting() {
+        let upstream_key = SessionSigningKey::generate().unwrap();
+        let hash = "66666666666666666666666666666666";
+        let (narinfo, nar) = build_signed_package(
+            &upstream_key,
+            hash,
+            "repeat-pkg",
+            b"#!/nix/store/66666666666666666666666666666666-sh\n",
+        );
+
+        let mut routes = HashMap::new();
+        routes.insert(format!("/{hash}.narinfo"), narinfo);
+        routes.insert(format!("/nar/{hash}.nar"), nar);
+
+        let cache = MockHttpsCache::start(routes);
+        let stage = tempfile::tempdir().unwrap();
+        let proxy = RewriteProxy::start(RewriteProxyConfig {
+            target_prefix: *b"/tmp/nAbCd",
+            staging_dir: stage.path().to_path_buf(),
+            upstreams: vec![format!("https://127.0.0.1:{}", cache.port)],
+            trusted_public_keys: vec![upstream_key.trusted_public_key().to_string()],
+            ca_bundle: Some(cache.ca_path.clone()),
+            max_nar_bytes: DEFAULT_MAX_NAR_BYTES,
+        })
+        .unwrap();
+
+        let token = proxy
+            .substituter_url()
+            .rsplit('/')
+            .next()
+            .unwrap()
+            .to_string();
+
+        let (st1, body1) = http_get_local(proxy.port(), &format!("/{token}/{hash}.narinfo"));
+        assert_eq!(st1, 200);
+        let staged_after_first = list_staging_files(stage.path());
+        assert_eq!(staged_after_first.len(), 1);
+        let first_path = staged_after_first[0].clone();
+
+        let (st2, body2) = http_get_local(proxy.port(), &format!("/{token}/{hash}.narinfo"));
+        assert_eq!(st2, 200);
+        assert_eq!(body1, body2);
+        assert_eq!(cache.narinfo_requests(), 1);
+        assert_eq!(cache.nar_requests(), 1);
+
+        // Staged file must not have been overwritten or replaced with a new sequence path.
+        let staged_after_second = list_staging_files(stage.path());
+        assert_eq!(staged_after_second, vec![first_path]);
+
+        // HEAD /nar/<hash>.nar must return 200 headers without evicting the staged file.
+        let (head_nar_st, _, head_nar_body) =
+            http_head_local(proxy.port(), &format!("/{token}/nar/{hash}.nar"));
+        assert_eq!(head_nar_st, 200);
+        assert!(head_nar_body.is_empty());
+        assert_eq!(list_staging_files(stage.path()).len(), 1);
+
+        // GET /nar/<hash>.nar serves the rewritten NAR and evicts it immediately.
+        let (nar_st, nar_body) = http_get_local(proxy.port(), &format!("/{token}/nar/{hash}.nar"));
+        assert_eq!(nar_st, 200);
+        assert!(nar_body.windows(10).any(|w| w == b"/tmp/nAbCd"));
+        assert!(nar_body.windows(10).all(|w| w != b"/nix/store"));
+        assert!(list_staging_files(stage.path()).is_empty());
+
+        let (evicted_st, _) = http_get_local(proxy.port(), &format!("/{token}/nar/{hash}.nar"));
+        assert_eq!(evicted_st, 404);
+    }
+
+    #[test]
+    fn concurrent_get_narinfo_single_flights_upstream_fetch() {
+        let upstream_key = SessionSigningKey::generate().unwrap();
+        let hash = "77777777777777777777777777777777";
+        let (narinfo, nar) = build_signed_package(
+            &upstream_key,
+            hash,
+            "concurrent-pkg",
+            b"#!/nix/store/77777777777777777777777777777777-sh\n",
+        );
+
+        let mut routes = HashMap::new();
+        routes.insert(format!("/{hash}.narinfo"), narinfo);
+        routes.insert(format!("/nar/{hash}.nar"), nar);
+
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let release_rx = Arc::new(Mutex::new(release_rx));
+        let hook: NarRequestHook = Arc::new(move |_| {
+            let _ = entered_tx.send(());
+            let _ = release_rx
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(5));
+        });
+
+        let cache = MockHttpsCache::start_with_hook(routes, Some(hook));
+        let stage = tempfile::tempdir().unwrap();
+        let proxy = RewriteProxy::start(RewriteProxyConfig {
+            target_prefix: *b"/tmp/nAbCd",
+            staging_dir: stage.path().to_path_buf(),
+            upstreams: vec![format!("https://127.0.0.1:{}", cache.port)],
+            trusted_public_keys: vec![upstream_key.trusted_public_key().to_string()],
+            ca_bundle: Some(cache.ca_path.clone()),
+            max_nar_bytes: DEFAULT_MAX_NAR_BYTES,
+        })
+        .unwrap();
+
+        let token = proxy
+            .substituter_url()
+            .rsplit('/')
+            .next()
+            .unwrap()
+            .to_string();
+        let port = proxy.port();
+        let req_path = format!("/{token}/{hash}.narinfo");
+
+        let path_a = req_path.clone();
+        let t_a = thread::spawn(move || http_get_local(port, &path_a));
+
+        // Wait until request A is actively downloading the upstream NAR.
+        entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("leader should reach upstream NAR fetch");
+
+        let path_b = req_path;
+        let t_b = thread::spawn(move || http_get_local(port, &path_b));
+
+        // Wait deterministically until request B registers as a waiter on the in-flight slot.
+        let wait_deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let has_waiter = proxy
+                .shared
+                .in_flight_nars
+                .0
+                .lock()
+                .unwrap()
+                .get(hash)
+                .is_some_and(|slot| slot.waiters.load(Ordering::Acquire) >= 1);
+            if has_waiter {
+                break;
+            }
+            assert!(
+                Instant::now() < wait_deadline,
+                "follower request did not join in-flight slot in time"
+            );
+            thread::yield_now();
+        }
+
+        // Release the upstream NAR download; both requests must complete with identical payloads.
+        release_tx.send(()).unwrap();
+        let (st_a, body_a) = t_a.join().unwrap();
+        let (st_b, body_b) = t_b.join().unwrap();
+
+        assert_eq!(st_a, 200);
+        assert_eq!(st_b, 200);
+        assert_eq!(body_a, body_b);
+        assert_eq!(cache.narinfo_requests(), 1);
+        assert_eq!(cache.nar_requests(), 1);
+        assert_eq!(list_staging_files(stage.path()).len(), 1);
+
+        // Consume staged NAR and verify zero orphaned temp files remain.
+        let (nar_st, _) = http_get_local(port, &format!("/{token}/nar/{hash}.nar"));
+        assert_eq!(nar_st, 200);
+        assert!(list_staging_files(stage.path()).is_empty());
+    }
+
+    #[test]
+    fn concurrent_get_narinfo_propagates_failure_cleanly() {
+        let upstream_key = SessionSigningKey::generate().unwrap();
+        let hash = "88888888888888888888888888888888";
+        let (narinfo, mut tampered_nar) = build_signed_package(
+            &upstream_key,
+            hash,
+            "tampered-concurrent",
+            b"#!/nix/store/88888888888888888888888888888888-sh\n",
+        );
+        if let Some(last) = tampered_nar.last_mut() {
+            *last ^= 0xFF;
+        }
+
+        let mut routes = HashMap::new();
+        routes.insert(format!("/{hash}.narinfo"), narinfo);
+        routes.insert(format!("/nar/{hash}.nar"), tampered_nar);
+
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let release_rx = Arc::new(Mutex::new(release_rx));
+        let hook: NarRequestHook = Arc::new(move |_| {
+            let _ = entered_tx.send(());
+            let _ = release_rx
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(5));
+        });
+
+        let cache = MockHttpsCache::start_with_hook(routes, Some(hook));
+        let stage = tempfile::tempdir().unwrap();
+        let proxy = RewriteProxy::start(RewriteProxyConfig {
+            target_prefix: *b"/tmp/nAbCd",
+            staging_dir: stage.path().to_path_buf(),
+            upstreams: vec![format!("https://127.0.0.1:{}", cache.port)],
+            trusted_public_keys: vec![upstream_key.trusted_public_key().to_string()],
+            ca_bundle: Some(cache.ca_path.clone()),
+            max_nar_bytes: DEFAULT_MAX_NAR_BYTES,
+        })
+        .unwrap();
+
+        let token = proxy
+            .substituter_url()
+            .rsplit('/')
+            .next()
+            .unwrap()
+            .to_string();
+        let port = proxy.port();
+        let req_path = format!("/{token}/{hash}.narinfo");
+
+        let path_a = req_path.clone();
+        let t_a = thread::spawn(move || http_get_local(port, &path_a));
+
+        entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("leader should reach upstream NAR fetch");
+
+        let path_b = req_path;
+        let t_b = thread::spawn(move || http_get_local(port, &path_b));
+
+        let wait_deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let has_waiter = proxy
+                .shared
+                .in_flight_nars
+                .0
+                .lock()
+                .unwrap()
+                .get(hash)
+                .is_some_and(|slot| slot.waiters.load(Ordering::Acquire) >= 1);
+            if has_waiter {
+                break;
+            }
+            assert!(
+                Instant::now() < wait_deadline,
+                "follower request did not join in-flight slot in time"
+            );
+            thread::yield_now();
+        }
+
+        release_tx.send(()).unwrap();
+        let (st_a, _) = t_a.join().unwrap();
+        let (st_b, _) = t_b.join().unwrap();
+
+        assert_eq!(st_a, 502);
+        assert_eq!(st_b, 502);
+        assert_eq!(cache.nar_requests(), 1);
+        assert!(list_staging_files(stage.path()).is_empty());
+        assert!(proxy.shared.in_flight_nars.0.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn benchmark_head_and_repeat_get_workloads() {
+        let upstream_key = SessionSigningKey::generate().unwrap();
+        let hash = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let mut payload = vec![b'X'; 512 * 1024];
+        payload[..43].copy_from_slice(b"/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+        let (narinfo, nar) = build_signed_package(&upstream_key, hash, "bench-pkg", &payload);
+
+        let mut routes = HashMap::new();
+        routes.insert(format!("/{hash}.narinfo"), narinfo);
+        routes.insert(format!("/nar/{hash}.nar"), nar);
+
+        let cache = MockHttpsCache::start(routes);
+        let stage = tempfile::tempdir().unwrap();
+        let proxy = RewriteProxy::start(RewriteProxyConfig {
+            target_prefix: *b"/tmp/nAbCd",
+            staging_dir: stage.path().to_path_buf(),
+            upstreams: vec![format!("https://127.0.0.1:{}", cache.port)],
+            trusted_public_keys: vec![upstream_key.trusted_public_key().to_string()],
+            ca_bundle: Some(cache.ca_path.clone()),
+            max_nar_bytes: DEFAULT_MAX_NAR_BYTES,
+        })
+        .unwrap();
+
+        let token = proxy
+            .substituter_url()
+            .rsplit('/')
+            .next()
+            .unwrap()
+            .to_string();
+
+        const ITERATIONS: usize = 5;
+
+        // Workload 1: N HEAD probes for an uncached hash.
+        cache.reset_metrics();
+        let head_start = Instant::now();
+        for _ in 0..ITERATIONS {
+            let (st, _, body) = http_head_local(proxy.port(), &format!("/{token}/{hash}.narinfo"));
+            assert_eq!(st, 200);
+            assert!(body.is_empty());
+        }
+        let head_elapsed = head_start.elapsed();
+        let head_nar_reqs = cache.nar_requests();
+        let head_bytes = cache.bytes_sent();
+        let head_staged = list_staging_files(stage.path()).len();
+        eprintln!(
+            "[BENCH HEAD x{ITERATIONS}] nar_requests={head_nar_reqs} bytes_sent={head_bytes} staged_files={head_staged} elapsed_ms={:.2}",
+            head_elapsed.as_secs_f64() * 1000.0
+        );
+
+        // Workload 2: N repeat GET lookups for the same hash.
+        cache.reset_metrics();
+        let get_start = Instant::now();
+        for _ in 0..ITERATIONS {
+            let (st, body) = http_get_local(proxy.port(), &format!("/{token}/{hash}.narinfo"));
+            assert_eq!(st, 200);
+            assert!(!body.is_empty());
+        }
+        let get_elapsed = get_start.elapsed();
+        let get_nar_reqs = cache.nar_requests();
+        let get_bytes = cache.bytes_sent();
+        let get_staged = list_staging_files(stage.path()).len();
+        eprintln!(
+            "[BENCH REPEAT GET x{ITERATIONS}] nar_requests={get_nar_reqs} bytes_sent={get_bytes} staged_files={get_staged} elapsed_ms={:.2}",
+            get_elapsed.as_secs_f64() * 1000.0
+        );
+
+        assert_eq!(head_nar_reqs, 0, "HEAD probes must not fetch upstream NARs");
+        assert_eq!(head_staged, 0, "HEAD probes must leave staging_dir empty");
+        assert_eq!(
+            get_nar_reqs, 1,
+            "repeat GET lookups must fetch upstream NAR only once"
+        );
+        assert_eq!(get_staged, 1, "repeat GET lookups must stage one file");
     }
 }

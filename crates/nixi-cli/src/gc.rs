@@ -1,5 +1,6 @@
 //! Safe flake-aware Nix store garbage collection (`nixi gc [--keep-flake <ref>...] [--dry-run] [--json] [--verbose]`).
 
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::fs;
 use std::io::Write;
@@ -18,6 +19,7 @@ use nixi_store::bootstrap::ensure_bootstrapped;
 use nixi_store::dev_env::resolve_local_flake_dir;
 use sha2::{Digest, Sha256};
 
+use crate::parallel::map_bounded;
 use crate::payload;
 
 /// Parsed arguments for `nixi gc`.
@@ -91,50 +93,71 @@ pub fn gcroot_stem(flake_ref: &str, cwd: &Path) -> (String, Option<PathBuf>) {
 
 /// Finds and (unless `dry_run`) removes stale GC roots in `gcroots_dir` whose recorded `.origin`
 /// repository directory no longer exists on disk.
+///
+/// Reads `gcroots_dir` once into memory so stale `.origin` files and their matching profile links
+/// are deleted in linear time with respect to directory entry count.
 #[must_use]
 pub fn sweep_stale_gcroots(gcroots_dir: &Path, dry_run: bool) -> Vec<String> {
-    let Ok(entries) = fs::read_dir(gcroots_dir) else {
+    let Ok(read_dir) = fs::read_dir(gcroots_dir) else {
         return Vec::new();
     };
-    let mut stale_stems = Vec::new();
-    for entry in entries.flatten() {
+    let mut entries: Vec<(String, PathBuf)> = Vec::new();
+    for entry in read_dir.flatten() {
         let path = entry.path();
         let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
             continue;
         };
+        entries.push((name.to_string(), path));
+    }
+
+    let mut stale_stems: HashSet<String> = HashSet::new();
+    let mut live_stems: HashSet<String> = HashSet::new();
+    let mut stale_list: Vec<String> = Vec::new();
+
+    for (name, path) in &entries {
         let Some(stem) = name.strip_suffix(".origin") else {
             continue;
         };
-        let Ok(origin_raw) = fs::read_to_string(&path) else {
+        let Ok(origin_raw) = fs::read_to_string(path) else {
             continue;
         };
         let origin_path = Path::new(origin_raw.trim());
         if origin_path.is_dir() {
+            live_stems.insert(stem.to_string());
             continue;
         }
-        stale_stems.push(stem.to_string());
+        stale_stems.insert(stem.to_string());
+        stale_list.push(stem.to_string());
         if !dry_run {
-            let _ = fs::remove_file(&path);
-            remove_profile_links_for_stem(gcroots_dir, stem);
+            let _ = fs::remove_file(path);
         }
     }
-    stale_stems.sort();
-    stale_stems
+
+    if !dry_run && !stale_stems.is_empty() {
+        for (name, path) in &entries {
+            if name.ends_with(".origin") || live_stems.contains(name.as_str()) {
+                continue;
+            }
+            if matches_stale_stem(name, &stale_stems) {
+                let _ = fs::remove_file(path);
+            }
+        }
+    }
+
+    stale_list.sort();
+    stale_list
 }
 
-fn remove_profile_links_for_stem(gcroots_dir: &Path, stem: &str) {
-    let prefix = format!("{stem}-");
-    let Ok(entries) = fs::read_dir(gcroots_dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let Some(name) = entry.file_name().to_str().map(str::to_string) else {
-            continue;
-        };
-        if name == stem || name.starts_with(&prefix) {
-            let _ = fs::remove_file(entry.path());
+fn matches_stale_stem(name: &str, stale_stems: &HashSet<String>) -> bool {
+    if stale_stems.contains(name) {
+        return true;
+    }
+    for (idx, _) in name.match_indices('-') {
+        if stale_stems.contains(&name[..idx]) {
+            return true;
         }
     }
+    false
 }
 
 /// Formats a byte count as a human-readable IEC unit string (e.g. `1.25 GiB`, `42.00 MiB`).
@@ -199,15 +222,17 @@ pub fn count_reclaimed_paths(stdout: &str, stderr: &str, fallback_delta: usize) 
             {
                 deleting_lines += 1;
             }
-            if let Some(prefix) = trimmed.strip_suffix(" store paths deleted,")
-                && let Ok(n) = prefix.trim().parse::<usize>()
-            {
-                return n;
-            }
-            if let Some((before, _)) = trimmed.split_once(" store paths deleted,")
-                && let Ok(n) = before.trim().parse::<usize>()
-            {
-                return n;
+            for marker in [" store paths deleted,", " store path deleted,"] {
+                if let Some(prefix) = trimmed.strip_suffix(marker)
+                    && let Ok(n) = prefix.trim().parse::<usize>()
+                {
+                    return n;
+                }
+                if let Some((before, _)) = trimmed.split_once(marker)
+                    && let Ok(n) = before.trim().parse::<usize>()
+                {
+                    return n;
+                }
             }
         }
     }
@@ -215,6 +240,111 @@ pub fn count_reclaimed_paths(stdout: &str, stderr: &str, fallback_delta: usize) 
         deleting_lines
     } else {
         fallback_delta
+    }
+}
+
+/// Parses reclaimed bytes from a `nix store gc` summary line such as
+/// `3 store paths deleted, 1.25 MiB freed`.
+///
+/// Supports `B`/`byte`/`bytes`, binary IEC units (`KiB`, `MiB`, `GiB`, `TiB`, `PiB`), and decimal
+/// SI units (`kB`/`KB`, `MB`, `GB`, `TB`, `PB`).
+///
+/// Note: parsed Nix GC byte summaries reflect Nix's reported unit precision (for example, two
+/// decimal places in `MiB`/`GiB`) rather than exact hardlink-deduplicated byte totals.
+#[must_use]
+pub fn parse_reclaimed_bytes(stdout: &str, stderr: &str) -> Option<u64> {
+    for text in [stdout, stderr] {
+        for line in text.lines() {
+            let trimmed = line.trim();
+            let after_deleted = trimmed
+                .split_once(" store paths deleted,")
+                .or_else(|| trimmed.split_once(" store path deleted,"))
+                .map(|(_, after)| after.trim());
+            let Some(after) = after_deleted else {
+                continue;
+            };
+            let Some(size_part) = after.strip_suffix("freed").map(str::trim) else {
+                continue;
+            };
+            if let Some(bytes) = parse_size_to_bytes(size_part) {
+                return Some(bytes);
+            }
+        }
+    }
+    None
+}
+
+fn parse_size_to_bytes(input: &str) -> Option<u64> {
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let split_idx = trimmed
+        .find(|c: char| !(c.is_ascii_digit() || c == '.'))
+        .unwrap_or(trimmed.len());
+    let num_str = &trimmed[..split_idx];
+    let unit = trimmed[split_idx..].trim();
+    if num_str.is_empty() {
+        return None;
+    }
+
+    let multiplier: f64 = match unit {
+        "" | "B" | "b" | "byte" | "bytes" => {
+            if !num_str.contains('.') {
+                return num_str.parse::<u64>().ok();
+            }
+            1.0
+        }
+        "KiB" | "kib" => 1024.0,
+        "MiB" | "mib" => 1024.0 * 1024.0,
+        "GiB" | "gib" => 1024.0 * 1024.0 * 1024.0,
+        "TiB" | "tib" => 1024.0 * 1024.0 * 1024.0 * 1024.0,
+        "PiB" | "pib" => 1024.0 * 1024.0 * 1024.0 * 1024.0 * 1024.0,
+        "kB" | "KB" | "kb" => 1_000.0,
+        "MB" | "mb" => 1_000_000.0,
+        "GB" | "gb" => 1_000_000_000.0,
+        "TB" | "tb" => 1_000_000_000_000.0,
+        "PB" | "pb" => 1_000_000_000_000_000.0,
+        _ => return None,
+    };
+
+    let value: f64 = num_str.parse().ok()?;
+    if !value.is_finite() || value < 0.0 {
+        return None;
+    }
+    let bytes = (value * multiplier).round();
+    if !bytes.is_finite() || bytes < 0.0 {
+        return None;
+    }
+    if bytes >= u64::MAX as f64 {
+        return Some(u64::MAX);
+    }
+    Some(bytes as u64)
+}
+
+/// Resolves reclaimed bytes for a live `nix store gc` run without walking the Nix store.
+///
+/// 1. When `reclaimed_paths == 0`, returns `0` immediately.
+/// 2. When `nix store gc` reports a freed-space summary, returns the parsed byte count (which
+///    reflects Nix's reported unit precision rather than exact hardlink-deduplicated byte totals).
+/// 3. Otherwise, falls back to the O(1) `disk_free_bytes` delta (`free_after - free_before`).
+#[must_use]
+pub fn resolve_reclaimed_bytes(
+    stdout: &str,
+    stderr: &str,
+    reclaimed_paths: usize,
+    free_before: Option<u64>,
+    free_after: Option<u64>,
+) -> u64 {
+    if reclaimed_paths == 0 {
+        return 0;
+    }
+    if let Some(parsed) = parse_reclaimed_bytes(stdout, stderr) {
+        return parsed;
+    }
+    match (free_before, free_after) {
+        (Some(before), Some(after)) => after.saturating_sub(before),
+        _ => 0,
     }
 }
 
@@ -262,6 +392,69 @@ fn json_str(s: &str) -> String {
     }
     out.push('"');
     out
+}
+
+struct PinJob<'a> {
+    flake_ref: &'a str,
+    profile_path: PathBuf,
+}
+
+struct PinEntry<'a> {
+    flake_ref: &'a str,
+    stem: String,
+    origin_dir: Option<PathBuf>,
+    profile_path: PathBuf,
+    job_idx: usize,
+}
+
+enum PinStatus {
+    Success,
+    Failed,
+    SpawnError(Option<NixiError>),
+}
+
+struct PinOutcome {
+    stderr: Vec<u8>,
+    status: PinStatus,
+}
+
+fn run_pin_gc_root(current_exe: &Path, job: &PinJob<'_>) -> PinOutcome {
+    let mut cmd = Command::new(current_exe);
+    cmd.args([
+        OsString::from("nix"),
+        OsString::from("develop"),
+        OsString::from(job.flake_ref),
+        OsString::from("--profile"),
+        job.profile_path.as_os_str().to_os_string(),
+        OsString::from("--command"),
+        OsString::from("true"),
+    ])
+    .stdin(Stdio::null())
+    .stdout(Stdio::null())
+    .stderr(Stdio::piped());
+
+    let output = match cmd.output() {
+        Ok(out) => out,
+        Err(e) => {
+            return PinOutcome {
+                stderr: Vec::new(),
+                status: PinStatus::SpawnError(Some(
+                    NixiError::general(format!("failed to pin GC root for '{}'", job.flake_ref))
+                        .with_detail(e.to_string()),
+                )),
+            };
+        }
+    };
+    if !output.status.success() {
+        return PinOutcome {
+            stderr: output.stderr,
+            status: PinStatus::Failed,
+        };
+    }
+    PinOutcome {
+        stderr: output.stderr,
+        status: PinStatus::Success,
+    }
 }
 
 fn count_dir_entries(dir: &Path) -> usize {
@@ -334,50 +527,91 @@ pub fn run_gc(
                 ))
                 .with_detail(e.to_string())
             })?;
+            let mut pin_entries = Vec::with_capacity(effective_keep.len());
+            let mut unique_jobs: Vec<PinJob<'_>> = Vec::new();
+            let mut job_index_by_stem: HashMap<String, usize> = HashMap::new();
             for flake_ref in &effective_keep {
                 let (stem, origin_dir) = gcroot_stem(flake_ref, &cwd);
                 let profile_path = gcroots_dir.join(&stem);
-                let mut cmd = Command::new(&current_exe);
-                cmd.args([
-                    OsString::from("nix"),
-                    OsString::from("develop"),
-                    OsString::from(flake_ref),
-                    OsString::from("--profile"),
-                    profile_path.as_os_str().to_os_string(),
-                    OsString::from("--command"),
-                    OsString::from("true"),
-                ])
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(if args.json {
-                    Stdio::piped()
+                let job_idx = if let Some(&existing_idx) = job_index_by_stem.get(&stem) {
+                    existing_idx
                 } else {
-                    Stdio::inherit()
+                    let idx = unique_jobs.len();
+                    job_index_by_stem.insert(stem.clone(), idx);
+                    unique_jobs.push(PinJob {
+                        flake_ref,
+                        profile_path: profile_path.clone(),
+                    });
+                    idx
+                };
+                pin_entries.push(PinEntry {
+                    flake_ref,
+                    stem,
+                    origin_dir,
+                    profile_path,
+                    job_idx,
                 });
-                let output = cmd.output().map_err(|e| {
-                    NixiError::general(format!("failed to pin GC root for '{flake_ref}'"))
-                        .with_detail(e.to_string())
-                })?;
-                if !output.status.success() {
-                    if args.json && !output.stderr.is_empty() {
-                        let _ = stderr.write_all(&output.stderr);
-                    }
+            }
+
+            let mut outcomes = map_bounded(&unique_jobs, |job| run_pin_gc_root(&current_exe, job));
+
+            // Abort before `nix store gc` if any pin failed, reporting the first failure in
+            // original `effective_keep` order.
+            for entry in &pin_entries {
+                let Some(outcome) = outcomes.get_mut(entry.job_idx) else {
                     return Err(NixiError::general(format!(
-                        "failed to pin GC root for '{flake_ref}' (aborting GC to protect active devShells)"
+                        "missing pin outcome for '{}'",
+                        entry.flake_ref
                     )));
+                };
+                match &mut outcome.status {
+                    PinStatus::Success => {}
+                    PinStatus::Failed => {
+                        if !outcome.stderr.is_empty() {
+                            let _ = stderr.write_all(&outcome.stderr);
+                            outcome.stderr.clear();
+                        }
+                        return Err(NixiError::general(format!(
+                            "failed to pin GC root for '{}' (aborting GC to protect active devShells)",
+                            entry.flake_ref
+                        )));
+                    }
+                    PinStatus::SpawnError(err) => {
+                        return Err(err.take().unwrap_or_else(|| {
+                            NixiError::general(format!(
+                                "failed to pin GC root for '{}'",
+                                entry.flake_ref
+                            ))
+                        }));
+                    }
                 }
-                if let Some(dir) = origin_dir {
-                    let origin_file = gcroots_dir.join(format!("{stem}.origin"));
+            }
+
+            let mut written_origins = vec![false; unique_jobs.len()];
+            for entry in &pin_entries {
+                if !args.json
+                    && let Some(outcome) = outcomes.get_mut(entry.job_idx)
+                    && !outcome.stderr.is_empty()
+                {
+                    let _ = stderr.write_all(&outcome.stderr);
+                    outcome.stderr.clear();
+                }
+                if let Some(dir) = &entry.origin_dir
+                    && let Some(written) = written_origins.get_mut(entry.job_idx)
+                    && !*written
+                {
+                    let origin_file = gcroots_dir.join(format!("{}.origin", entry.stem));
                     let content = format!("{}\n", dir.display());
                     let _ = atomic_write_file(&origin_file, content.as_bytes(), 0o600, false);
+                    *written = true;
                 }
                 if !args.json {
                     let _ = writeln_pipe_safe(
                         stdout,
                         &format!(
                             "Pinned GC root '{}' -> {}",
-                            flake_ref,
-                            profile_path.display()
+                            entry.flake_ref,
+                            entry.profile_path.display()
                         ),
                     );
                 }
@@ -450,7 +684,7 @@ pub fn run_gc(
         return Ok(0);
     }
 
-    let store_before = dir_size_bytes(&paths.store_dir());
+    let free_before = disk_free_bytes(paths.root()).ok();
     let entries_before = count_dir_entries(&paths.store_dir());
     let output = Command::new(&current_exe)
         .args(["nix", "store", "gc"])
@@ -474,15 +708,20 @@ pub fn run_gc(
         return Ok(exit_status_to_u8(output.status));
     }
 
-    let store_after = dir_size_bytes(&paths.store_dir());
     let entries_after = count_dir_entries(&paths.store_dir());
-    let freed = store_before.saturating_sub(store_after);
     let reclaimed_paths = count_reclaimed_paths(
         &filtered_out,
         &filtered_err,
         entries_before.saturating_sub(entries_after),
     );
     let free_bytes = disk_free_bytes(paths.root()).ok();
+    let freed = resolve_reclaimed_bytes(
+        &filtered_out,
+        &filtered_err,
+        reclaimed_paths,
+        free_before,
+        free_bytes,
+    );
 
     if args.json {
         let report = GcReport {
@@ -670,5 +909,193 @@ mod tests {
             3
         );
         assert_eq!(count_reclaimed_paths("", "", 5), 5);
+    }
+
+    #[test]
+    fn parses_reclaimed_bytes_across_binary_and_decimal_units() {
+        assert_eq!(
+            parse_reclaimed_bytes("0 store paths deleted, 0.00 MiB freed\n", ""),
+            Some(0)
+        );
+        assert_eq!(
+            parse_reclaimed_bytes("1 store path deleted, 512 B freed\n", ""),
+            Some(512)
+        );
+        assert_eq!(
+            parse_reclaimed_bytes("1 store paths deleted, 4096 bytes freed\n", ""),
+            Some(4096)
+        );
+        assert_eq!(
+            parse_reclaimed_bytes("2 store paths deleted, 2.00 KiB freed\n", ""),
+            Some(2048)
+        );
+        assert_eq!(
+            parse_reclaimed_bytes("3 store paths deleted, 1.25 MiB freed\n", ""),
+            Some(1_310_720)
+        );
+        assert_eq!(
+            parse_reclaimed_bytes("", "4 store paths deleted, 1.50 GiB freed\n"),
+            Some(1_610_612_736)
+        );
+        assert_eq!(
+            parse_reclaimed_bytes("5 store paths deleted, 2.50 TiB freed\n", ""),
+            Some(2_748_779_069_440)
+        );
+        // Decimal SI units
+        assert_eq!(
+            parse_reclaimed_bytes("1 store paths deleted, 1.5 kB freed\n", ""),
+            Some(1_500)
+        );
+        assert_eq!(
+            parse_reclaimed_bytes("1 store paths deleted, 2.5 KB freed\n", ""),
+            Some(2_500)
+        );
+        assert_eq!(
+            parse_reclaimed_bytes("1 store paths deleted, 3.25 MB freed\n", ""),
+            Some(3_250_000)
+        );
+        assert_eq!(
+            parse_reclaimed_bytes("1 store paths deleted, 1.50 GB freed\n", ""),
+            Some(1_500_000_000)
+        );
+        assert_eq!(
+            parse_reclaimed_bytes("1 store paths deleted, 2.0 TB freed\n", ""),
+            Some(2_000_000_000_000)
+        );
+        // Missing or unrecognized summary returns None
+        assert_eq!(parse_reclaimed_bytes("", ""), None);
+        assert_eq!(
+            parse_reclaimed_bytes("deleting '/nix/store/abc'\n", ""),
+            None
+        );
+        assert_eq!(
+            parse_reclaimed_bytes("1 store paths deleted, 5.00 Frobs freed\n", ""),
+            None
+        );
+    }
+
+    #[test]
+    fn resolves_reclaimed_bytes_for_zero_parsed_and_fallback_cases() {
+        // Zero deleted paths immediately reports 0 without using fallback delta.
+        assert_eq!(
+            resolve_reclaimed_bytes(
+                "0 store paths deleted, 99.00 MiB freed\n",
+                "",
+                0,
+                Some(100),
+                Some(5000),
+            ),
+            0
+        );
+        // Parsed Nix summary takes precedence over disk_free_bytes delta.
+        assert_eq!(
+            resolve_reclaimed_bytes(
+                "1 store paths deleted, 2.00 KiB freed\n",
+                "",
+                1,
+                Some(1000),
+                Some(9000),
+            ),
+            2048
+        );
+        // Missing byte summary falls back to O(1) disk_free_bytes delta.
+        assert_eq!(
+            resolve_reclaimed_bytes(
+                "",
+                "deleting '/nix/store/a'\n",
+                1,
+                Some(10_000),
+                Some(14_096),
+            ),
+            4096
+        );
+        // Saturates to 0 if free space decreased due to concurrent disk activity.
+        assert_eq!(
+            resolve_reclaimed_bytes("", "", 1, Some(14_096), Some(10_000)),
+            0
+        );
+        // Missing disk_free_bytes returns 0 cleanly.
+        assert_eq!(resolve_reclaimed_bytes("", "", 1, None, Some(10_000)), 0);
+    }
+
+    #[test]
+    fn sweeps_many_stale_gcroots_and_profile_links_without_touching_live_roots() {
+        let tmp = tempfile::tempdir().unwrap();
+        let gcroots = tmp.path().join("gcroots");
+        let live_repo = tmp.path().join("live-repo");
+        fs::create_dir_all(&gcroots).unwrap();
+        fs::create_dir_all(&live_repo).unwrap();
+
+        // Seed 5 live roots with multiple profile link generations.
+        for i in 0..5 {
+            let stem = format!("aaaa0000000{i}-default");
+            fs::write(
+                gcroots.join(format!("{stem}.origin")),
+                format!("{}\n", live_repo.display()),
+            )
+            .unwrap();
+            symlink("/nix/store/live", gcroots.join(&stem)).unwrap();
+            symlink("/nix/store/live", gcroots.join(format!("{stem}-1-link"))).unwrap();
+        }
+
+        // Seed a live root whose stem shares a hyphenated prefix with a stale stem.
+        let stale_prefix_stem = "cccc00000000-dev";
+        let live_longer_stem = "cccc00000000-dev-extra";
+        fs::write(
+            gcroots.join(format!("{stale_prefix_stem}.origin")),
+            format!("{}\n", tmp.path().join("gone-prefix").display()),
+        )
+        .unwrap();
+        symlink("/nix/store/dead", gcroots.join(stale_prefix_stem)).unwrap();
+        symlink(
+            "/nix/store/dead",
+            gcroots.join(format!("{stale_prefix_stem}-1-link")),
+        )
+        .unwrap();
+        fs::write(
+            gcroots.join(format!("{live_longer_stem}.origin")),
+            format!("{}\n", live_repo.display()),
+        )
+        .unwrap();
+        symlink("/nix/store/live", gcroots.join(live_longer_stem)).unwrap();
+
+        // Seed 100 stale roots, each with an .origin file and 3 profile links.
+        for i in 0..100 {
+            let stem = format!("bbbb{i:08}-shell");
+            let dead_repo = tmp.path().join(format!("dead-repo-{i}"));
+            fs::write(
+                gcroots.join(format!("{stem}.origin")),
+                format!("{}\n", dead_repo.display()),
+            )
+            .unwrap();
+            symlink("/nix/store/dead", gcroots.join(&stem)).unwrap();
+            symlink("/nix/store/dead", gcroots.join(format!("{stem}-1-link"))).unwrap();
+            symlink("/nix/store/dead", gcroots.join(format!("{stem}-2-link"))).unwrap();
+        }
+
+        let removed = sweep_stale_gcroots(&gcroots, false);
+        assert_eq!(removed.len(), 101);
+
+        // All stale .origin files and profile links must be gone.
+        assert!(!gcroots.join(format!("{stale_prefix_stem}.origin")).exists());
+        assert!(fs::symlink_metadata(gcroots.join(stale_prefix_stem)).is_err());
+        assert!(fs::symlink_metadata(gcroots.join(format!("{stale_prefix_stem}-1-link"))).is_err());
+        for i in 0..100 {
+            let stem = format!("bbbb{i:08}-shell");
+            assert!(!gcroots.join(format!("{stem}.origin")).exists());
+            assert!(fs::symlink_metadata(gcroots.join(&stem)).is_err());
+            assert!(fs::symlink_metadata(gcroots.join(format!("{stem}-1-link"))).is_err());
+            assert!(fs::symlink_metadata(gcroots.join(format!("{stem}-2-link"))).is_err());
+        }
+
+        // All live roots (including the longer-prefix one) must remain intact.
+        assert!(gcroots.join(format!("{live_longer_stem}.origin")).exists());
+        assert!(fs::symlink_metadata(gcroots.join(live_longer_stem)).is_ok());
+        for i in 0..5 {
+            let stem = format!("aaaa0000000{i}-default");
+            assert!(gcroots.join(format!("{stem}.origin")).exists());
+            assert!(fs::symlink_metadata(gcroots.join(&stem)).is_ok());
+            assert!(fs::symlink_metadata(gcroots.join(format!("{stem}-1-link"))).is_ok());
+        }
     }
 }

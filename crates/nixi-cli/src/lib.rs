@@ -7,6 +7,7 @@ pub mod dispatch;
 pub mod doctor;
 pub mod gc;
 pub mod init;
+pub mod parallel;
 pub mod payload;
 
 use std::ffi::OsString;

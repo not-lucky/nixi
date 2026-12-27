@@ -250,17 +250,24 @@ pub fn fsync_dir(dir: &Path) -> io::Result<()> {
     }
 }
 
-/// Atomically writes `data` to `path` via a sibling temp file + `fsync` + `rename(2)`.
+/// Atomically writes to `path` via a sibling temp file + `fsync` + `rename(2)` by passing the
+/// freshly created temporary [`File`] (`0o600`) to `writer`.
+///
+/// If `writer` returns an error (or any durability/rename step fails), the sibling temporary file
+/// is removed before returning the error.
 ///
 /// When `follow_symlink_target` is `true` and `path` is an existing symlink (e.g., Stow or
 /// Home Manager managed dotfiles), writes atomically to the resolved symlink target so the
 /// symlink itself is preserved.
-pub fn atomic_write_file(
+pub fn atomic_write_with<T, F>(
     path: &Path,
-    data: &[u8],
     mode: u32,
     follow_symlink_target: bool,
-) -> io::Result<()> {
+    writer: F,
+) -> io::Result<T>
+where
+    F: FnOnce(&mut File) -> io::Result<T>,
+{
     let target = if follow_symlink_target
         && fs::symlink_metadata(path)
             .map(|m| m.file_type().is_symlink())
@@ -287,24 +294,38 @@ pub fn atomic_write_file(
         .unwrap_or("file");
     let tmp_path = parent.join(format!(".{file_name}.nixi-tmp.{pid}.{seq}"));
 
-    let write_result = (|| -> io::Result<()> {
+    let write_result = (|| -> io::Result<T> {
         let mut f = OpenOptions::new()
             .write(true)
             .create_new(true)
             .mode(0o600)
             .open(&tmp_path)?;
-        f.write_all(data)?;
+        let out = writer(&mut f)?;
         f.sync_all()?;
         fs::set_permissions(&tmp_path, fs::Permissions::from_mode(mode))?;
         fs::rename(&tmp_path, &target)?;
         fsync_dir(parent)?;
-        Ok(())
+        Ok(out)
     })();
 
     if write_result.is_err() {
         let _ = fs::remove_file(&tmp_path);
     }
     write_result
+}
+
+/// Atomically writes `data` to `path` via a sibling temp file + `fsync` + `rename(2)`.
+///
+/// When `follow_symlink_target` is `true` and `path` is an existing symlink (e.g., Stow or
+/// Home Manager managed dotfiles), writes atomically to the resolved symlink target so the
+/// symlink itself is preserved.
+pub fn atomic_write_file(
+    path: &Path,
+    data: &[u8],
+    mode: u32,
+    follow_symlink_target: bool,
+) -> io::Result<()> {
+    atomic_write_with(path, mode, follow_symlink_target, |f| f.write_all(data))
 }
 
 /// Atomically creates or replaces a symlink at `link_path` pointing to `target`.
@@ -419,5 +440,43 @@ mod tests {
 
         assert_eq!(dir_size_bytes(tmp.path()), 1536);
         assert_eq!(dir_size_bytes(&tmp.path().join("missing")), 0);
+    }
+
+    #[test]
+    fn atomic_write_with_streams_sets_mode_and_cleans_up_on_error() {
+        let tmp = tempfile::tempdir().unwrap();
+        let target = tmp.path().join("out.bin");
+
+        let written = atomic_write_with(&target, 0o755, false, |f| {
+            f.write_all(b"part1-")?;
+            f.write_all(b"part2")?;
+            Ok(11usize)
+        })
+        .unwrap();
+        assert_eq!(written, 11);
+        assert_eq!(fs::read(&target).unwrap(), b"part1-part2");
+        assert_eq!(
+            fs::metadata(&target).unwrap().permissions().mode() & 0o777,
+            0o755
+        );
+
+        // On closure failure, existing target must remain untouched and no temp file may linger.
+        let err = atomic_write_with(&target, 0o600, false, |f| {
+            f.write_all(b"corrupt")?;
+            Err::<(), _>(io::Error::other("simulated write failure"))
+        })
+        .unwrap_err();
+        assert!(err.to_string().contains("simulated write failure"));
+        assert_eq!(fs::read(&target).unwrap(), b"part1-part2");
+        assert_eq!(
+            fs::metadata(&target).unwrap().permissions().mode() & 0o777,
+            0o755
+        );
+
+        let entries: Vec<_> = fs::read_dir(tmp.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(entries, vec![std::ffi::OsString::from("out.bin")]);
     }
 }

@@ -141,7 +141,7 @@ On native macOS (`rewrite` Tier 1), warm overhead consists of binary launch + `l
   1. Acquire exclusive lock on `$NIXI_HOME/locks/bootstrap.lock`. If contended, wait (printing a single `stderr` notice after 1 second: `Waiting for another nixi process to finish initializing...`) and re-check `.ready-<build-id>` upon acquisition.
   2. Sweep stale `$NIXI_HOME/runtime/.staging-<pid>-*` directories whose creator PID is dead.
   3. Extract embedded payload into `$NIXI_HOME/runtime/.staging-<pid>-<rand>/` (`0700`, same filesystem) with full archive hardening per [`01-security-and-invariants.md` §3](01-security-and-invariants.md#3-archive-extraction-hardening).
-  4. `fsync` extracted tree and staging directory, atomically `rename(2)` to `$NIXI_HOME/runtime/<payload-sha256>/`, atomically swap `runtime/current`, write `.ready-<build-id>`, and release `bootstrap.lock`.
+  4. `fsync` the staging directory (`fsync_dir`), atomically `rename(2)` to `$NIXI_HOME/runtime/<payload-sha256>/`, `fsync` the parent `runtime/` directory (`fsync_dir`), atomically swap `runtime/current`, write `.ready-<build-id>`, and release `bootstrap.lock`.
 
 ### Concurrency Lock Registry
 Use `flock(2)` on Unix (`LockFileEx` on Windows). On NFS filesystems (detected via `statfs` `f_type == NFS_SUPER_MAGIC` on Linux HPC clusters) where `flock` may be unsupported or local-only, fall back to atomic `O_CREAT | O_EXCL` lockfiles with PID + hostname liveness checks.

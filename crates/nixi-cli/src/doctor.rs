@@ -114,7 +114,7 @@ pub fn run_doctor_with_url_and_format(
     json: bool,
     stdout: &mut dyn Write,
 ) -> u8 {
-    let report = collect_doctor_report(cfg, paths, probe_url);
+    let report = collect_doctor_report(cfg, paths, probe_url, json);
     if json {
         render_doctor_json(&report, stdout);
     } else {
@@ -124,9 +124,21 @@ pub fn run_doctor_with_url_and_format(
 }
 
 /// Executes all local environment, engine ladder, profile drift, and strict-TLS cache probes once.
-fn collect_doctor_report(cfg: &EnvConfig, paths: &NixiPaths, probe_url: &str) -> DoctorReport {
+///
+/// Only walks `$NIXI_HOME/store` via `dir_size_bytes` when `compute_store_size` is `true`
+/// (i.e. `--json` mode), keeping plain-text `nixi doctor` constant-time regardless of store size.
+fn collect_doctor_report(
+    cfg: &EnvConfig,
+    paths: &NixiPaths,
+    probe_url: &str,
+    compute_store_size: bool,
+) -> DoctorReport {
     let bootstrapped = is_bootstrapped(paths, payload::BUILD_ID);
-    let store_bytes = dir_size_bytes(&paths.store_dir());
+    let store_bytes = if compute_store_size {
+        dir_size_bytes(&paths.store_dir())
+    } else {
+        0
+    };
     let disk_free = disk_free_bytes(paths.root()).ok();
     let nixi_home_noexec = is_noexec(paths.root()).ok();
     let tmp_noexec = is_noexec(Path::new("/tmp")).ok();
@@ -795,5 +807,31 @@ mod tests {
         assert!(rendered.contains("\"active_backend\": \"namespace (Tier 1)\""));
         assert!(rendered.contains("\"http_status\": 200"));
         assert!(rendered.contains("\"exit_code\": 0"));
+    }
+
+    #[test]
+    fn collect_doctor_report_skips_store_walk_unless_requested() {
+        let tmp = tempfile::tempdir().unwrap();
+        let nixi_home = tmp.path().join("nixi-home");
+        let store_dir = nixi_home.join("store");
+        fs::create_dir_all(&store_dir).unwrap();
+        fs::write(store_dir.join("sample-a"), vec![b'a'; 1500]).unwrap();
+        fs::write(store_dir.join("sample-b"), vec![b'b'; 2596]).unwrap();
+
+        let paths = NixiPaths::new(nixi_home.clone());
+        let cfg = EnvConfig {
+            nixi_home,
+            nixi_home_explicit: true,
+            home_dir: None,
+            engine_override: None,
+            debug: nixi_core::env::DebugLevel::Quiet,
+        };
+        let probe_url = "https://127.0.0.1:1/nix-cache-info";
+
+        let text_report = collect_doctor_report(&cfg, &paths, probe_url, false);
+        assert_eq!(text_report.store_bytes, 0);
+
+        let json_report = collect_doctor_report(&cfg, &paths, probe_url, true);
+        assert_eq!(json_report.store_bytes, 4096);
     }
 }

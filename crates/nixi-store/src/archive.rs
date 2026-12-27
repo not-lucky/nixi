@@ -1,5 +1,6 @@
 //! Hardened streaming `.tar.gz` archive extraction (`specs/01-security-and-invariants.md` §3).
 
+use std::collections::BTreeSet;
 use std::fs::{self, File};
 use std::io::{self, Read};
 use std::os::unix::fs::{PermissionsExt, symlink};
@@ -249,14 +250,39 @@ fn validate_link_target(entry_rel: &Path, target: &Path, is_hardlink: bool) -> R
     Ok(())
 }
 
+fn top_level_component(rel_path: &Path) -> Option<&str> {
+    match rel_path.components().next()? {
+        Component::Normal(part) => part.to_str(),
+        _ => None,
+    }
+}
+
 /// Extracts a `.tar.gz` stream into `staging_root` enforcing all `specs/01` §3 security invariants.
 ///
 /// The caller should wrap `staging_root` in [`StagingGuard`] so partial extractions are removed
-/// on error or signal interruption.
+/// on error or signal interruption. Individual extracted files are not `fsync`ed; callers handle
+/// publication durability (such as directory `fsync_dir` and atomic `rename(2)`).
 pub fn extract_tar_gz_hardened<R: Read>(
     reader: R,
     staging_root: &Path,
     limits: ExtractLimits,
+) -> Result<usize> {
+    extract_tar_gz_hardened_filtered(reader, staging_root, limits, None)
+}
+
+/// Extracts a `.tar.gz` stream into `staging_root` enforcing all `specs/01` §3 security invariants,
+/// optionally restricting disk extraction to entries whose top-level path component is present in
+/// `top_level_allowlist`.
+///
+/// Decompression byte limits, entry count limits, path traversal checks, symlink/hardlink checks,
+/// and special-file bans are enforced on every archive entry, including skipped entries. When
+/// `top_level_allowlist` is `Some`, hardlinks inside an extracted store path must also target a
+/// path within that same top-level store path.
+pub fn extract_tar_gz_hardened_filtered<R: Read>(
+    reader: R,
+    staging_root: &Path,
+    limits: ExtractLimits,
+    top_level_allowlist: Option<&BTreeSet<String>>,
 ) -> Result<usize> {
     let gz = GzDecoder::new(reader);
     let limited = LimitedReader::new(gz, limits.max_bytes);
@@ -299,9 +325,73 @@ pub fn extract_tar_gz_hardened<R: Read>(
             continue;
         }
 
+        let entry_top = top_level_component(&rel_path);
+        let should_extract = match top_level_allowlist {
+            None => true,
+            Some(allowlist) => entry_top.is_some_and(|name| allowlist.contains(name)),
+        };
+
         let entry_type = entry.header().entry_type();
         // Strip setuid (04000), setgid (02000), and sticky (01000) bits per specs/01 §3.4.
         let safe_mode = entry.header().mode().unwrap_or(0o644) & 0o0777;
+
+        if !should_extract {
+            match entry_type {
+                EntryType::Directory => {}
+                EntryType::Regular | EntryType::Continuous => {
+                    // Drain through LimitedReader so decompression bomb ceilings still apply
+                    // without creating files, writing bytes, or calling fsync on disk.
+                    io::copy(&mut entry, &mut io::sink()).map_err(|e| {
+                        if e.kind() == io::ErrorKind::InvalidData {
+                            NixiError::security("archive exceeded decompression byte limit")
+                                .with_detail(e.to_string())
+                        } else {
+                            NixiError::general(format!("failed to scan '{}'", rel_path.display()))
+                                .with_detail(e.to_string())
+                        }
+                    })?;
+                }
+                EntryType::Symlink => {
+                    let target = entry
+                        .link_name()
+                        .map_err(|e| {
+                            NixiError::security("invalid symlink target").with_detail(e.to_string())
+                        })?
+                        .ok_or_else(|| NixiError::security("symlink entry missing target"))?
+                        .into_owned();
+                    validate_link_target(&rel_path, &target, false)?;
+                }
+                EntryType::Link => {
+                    let target = entry
+                        .link_name()
+                        .map_err(|e| {
+                            NixiError::security("invalid hardlink target")
+                                .with_detail(e.to_string())
+                        })?
+                        .ok_or_else(|| NixiError::security("hardlink entry missing target"))?
+                        .into_owned();
+                    let clean_target = validate_rel_path(&target)?;
+                    validate_link_target(&rel_path, &clean_target, true)?;
+                }
+                EntryType::Char | EntryType::Block | EntryType::Fifo => {
+                    return Err(NixiError::security(format!(
+                        "archive contains forbidden special file '{}'",
+                        rel_path.display()
+                    )));
+                }
+                EntryType::XGlobalHeader
+                | EntryType::XHeader
+                | EntryType::GNULongName
+                | EntryType::GNULongLink => {}
+                _ => {
+                    return Err(NixiError::security(format!(
+                        "archive contains unsupported entry type for '{}'",
+                        rel_path.display()
+                    )));
+                }
+            }
+            continue;
+        }
 
         ensure_no_symlink_ancestors(staging_root, &rel_path)?;
         let dest = staging_root.join(&rel_path);
@@ -349,10 +439,7 @@ pub fn extract_tar_gz_hardened<R: Read>(
                             .with_detail(e.to_string())
                     }
                 })?;
-                out_file.sync_all().map_err(|e| {
-                    NixiError::general(format!("failed to fsync '{}'", dest.display()))
-                        .with_detail(e.to_string())
-                })?;
+                drop(out_file);
                 fs::set_permissions(&dest, fs::Permissions::from_mode(safe_mode)).map_err(|e| {
                     NixiError::general(format!("failed to set mode on '{}'", dest.display()))
                         .with_detail(e.to_string())
@@ -385,6 +472,14 @@ pub fn extract_tar_gz_hardened<R: Read>(
                     .into_owned();
                 let clean_target = validate_rel_path(&target)?;
                 validate_link_target(&rel_path, &clean_target, true)?;
+                if top_level_allowlist.is_some() && top_level_component(&clean_target) != entry_top
+                {
+                    return Err(NixiError::security(format!(
+                        "archive hardlink escapes extracted store path: '{}' -> '{}'",
+                        rel_path.display(),
+                        clean_target.display()
+                    )));
+                }
                 ensure_no_symlink_ancestors(staging_root, &clean_target)?;
                 let target_full = staging_root.join(&clean_target);
                 fs::hard_link(&target_full, &dest).map_err(|e| {
@@ -583,5 +678,236 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(err2.exit_code(), exit_code::SECURITY);
+    }
+
+    #[test]
+    fn filtered_extraction_stages_only_allowlisted_paths_and_enforces_security() {
+        use std::os::unix::fs::MetadataExt;
+
+        let archive = build_tar_gz(|b| {
+            let mut d1 = Header::new_gnu();
+            d1.set_entry_type(EntryType::Directory);
+            d1.set_size(0);
+            d1.set_mode(0o755);
+            b.append_data(&mut d1, "cached-pkg", &[][..]).unwrap();
+
+            let mut f1 = Header::new_gnu();
+            f1.set_size(12);
+            f1.set_mode(0o644);
+            b.append_data(&mut f1, "cached-pkg/libfoo.so", &b"cached-bytes"[..])
+                .unwrap();
+
+            let mut d2 = Header::new_gnu();
+            d2.set_entry_type(EntryType::Directory);
+            d2.set_size(0);
+            d2.set_mode(0o555);
+            b.append_data(&mut d2, "missing-pkg", &[][..]).unwrap();
+
+            let mut f2 = Header::new_gnu();
+            f2.set_size(7);
+            f2.set_mode(0o755);
+            b.append_data(&mut f2, "missing-pkg/app", &b"run-app"[..])
+                .unwrap();
+
+            // Intra-store-path hardlink inside the allowlisted store path must succeed.
+            let mut hl = Header::new_gnu();
+            hl.set_entry_type(EntryType::Link);
+            hl.set_size(0);
+            b.append_link(&mut hl, "missing-pkg/app-link", "missing-pkg/app")
+                .unwrap();
+        });
+
+        let allowlist = BTreeSet::from(["missing-pkg".to_string()]);
+        let tmp = tempfile::tempdir().unwrap();
+        let count = extract_tar_gz_hardened_filtered(
+            &archive[..],
+            tmp.path(),
+            ExtractLimits::default(),
+            Some(&allowlist),
+        )
+        .unwrap();
+        assert_eq!(count, 5);
+        assert!(!tmp.path().join("cached-pkg").exists());
+        assert_eq!(
+            fs::read(tmp.path().join("missing-pkg/app")).unwrap(),
+            b"run-app"
+        );
+        let main_ino = fs::metadata(tmp.path().join("missing-pkg/app"))
+            .unwrap()
+            .ino();
+        let link_ino = fs::metadata(tmp.path().join("missing-pkg/app-link"))
+            .unwrap()
+            .ino();
+        assert_eq!(main_ino, link_ino);
+        // Restore writable mode so tempdir cleanup succeeds.
+        fs::set_permissions(
+            tmp.path().join("missing-pkg"),
+            fs::Permissions::from_mode(0o700),
+        )
+        .unwrap();
+
+        // Decompression byte limit must still be enforced on skipped entries.
+        let big_skipped = build_tar_gz(|b| {
+            let data = vec![b'Z'; 4096];
+            let mut f = Header::new_gnu();
+            f.set_size(data.len() as u64);
+            f.set_mode(0o644);
+            b.append_data(&mut f, "cached-pkg/huge", &data[..]).unwrap();
+        });
+        let tmp_bomb = tempfile::tempdir().unwrap();
+        let err = extract_tar_gz_hardened_filtered(
+            &big_skipped[..],
+            tmp_bomb.path(),
+            ExtractLimits {
+                max_bytes: 1024,
+                max_entries: 100,
+            },
+            Some(&allowlist),
+        )
+        .unwrap_err();
+        assert_eq!(err.exit_code(), exit_code::SECURITY);
+
+        // Entry count limit must still be enforced across skipped entries.
+        let many_skipped = build_tar_gz(|b| {
+            for i in 0..5 {
+                let mut f = Header::new_gnu();
+                f.set_size(1);
+                f.set_mode(0o644);
+                b.append_data(&mut f, format!("cached-pkg/f{i}"), &b"x"[..])
+                    .unwrap();
+            }
+        });
+        let err_entries = extract_tar_gz_hardened_filtered(
+            &many_skipped[..],
+            tmp_bomb.path(),
+            ExtractLimits {
+                max_bytes: 1024 * 1024,
+                max_entries: 3,
+            },
+            Some(&allowlist),
+        )
+        .unwrap_err();
+        assert_eq!(err_entries.exit_code(), exit_code::SECURITY);
+
+        // Escaping symlink and forbidden special file on skipped entries must still be rejected.
+        let bad_symlink = build_tar_gz(|b| {
+            let mut s = Header::new_gnu();
+            s.set_entry_type(EntryType::Symlink);
+            s.set_size(0);
+            b.append_link(&mut s, "cached-pkg/evil", "../../etc/passwd")
+                .unwrap();
+        });
+        let err_sym = extract_tar_gz_hardened_filtered(
+            &bad_symlink[..],
+            tmp_bomb.path(),
+            ExtractLimits::default(),
+            Some(&allowlist),
+        )
+        .unwrap_err();
+        assert_eq!(err_sym.exit_code(), exit_code::SECURITY);
+
+        let bad_fifo = build_tar_gz(|b| {
+            let mut h = Header::new_gnu();
+            h.set_entry_type(EntryType::Fifo);
+            h.set_size(0);
+            h.set_mode(0o644);
+            b.append_data(&mut h, "cached-pkg/pipe", &[][..]).unwrap();
+        });
+        let err_fifo = extract_tar_gz_hardened_filtered(
+            &bad_fifo[..],
+            tmp_bomb.path(),
+            ExtractLimits::default(),
+            Some(&allowlist),
+        )
+        .unwrap_err();
+        assert_eq!(err_fifo.exit_code(), exit_code::SECURITY);
+    }
+
+    #[test]
+    fn filtered_extraction_rejects_cross_store_path_or_skipped_hardlink() {
+        let to_skipped = build_tar_gz(|b| {
+            let mut f = Header::new_gnu();
+            f.set_size(4);
+            f.set_mode(0o644);
+            b.append_data(&mut f, "cached-pkg/lib.so", &b"data"[..])
+                .unwrap();
+
+            let mut hl = Header::new_gnu();
+            hl.set_entry_type(EntryType::Link);
+            hl.set_size(0);
+            b.append_link(&mut hl, "missing-pkg/escape", "cached-pkg/lib.so")
+                .unwrap();
+        });
+        let allowlist = BTreeSet::from(["missing-pkg".to_string()]);
+        let tmp = tempfile::tempdir().unwrap();
+        let err = extract_tar_gz_hardened_filtered(
+            &to_skipped[..],
+            tmp.path(),
+            ExtractLimits::default(),
+            Some(&allowlist),
+        )
+        .unwrap_err();
+        assert_eq!(err.exit_code(), exit_code::SECURITY);
+
+        // Even when both top-level store paths are allowlisted, a hardlink must stay inside its own store path.
+        let cross_allowed = build_tar_gz(|b| {
+            let mut f = Header::new_gnu();
+            f.set_size(4);
+            f.set_mode(0o644);
+            b.append_data(&mut f, "pkg-a/file", &b"data"[..]).unwrap();
+
+            let mut hl = Header::new_gnu();
+            hl.set_entry_type(EntryType::Link);
+            hl.set_size(0);
+            b.append_link(&mut hl, "pkg-b/link", "pkg-a/file").unwrap();
+        });
+        let both = BTreeSet::from(["pkg-a".to_string(), "pkg-b".to_string()]);
+        let tmp2 = tempfile::tempdir().unwrap();
+        let err2 = extract_tar_gz_hardened_filtered(
+            &cross_allowed[..],
+            tmp2.path(),
+            ExtractLimits::default(),
+            Some(&both),
+        )
+        .unwrap_err();
+        assert_eq!(err2.exit_code(), exit_code::SECURITY);
+    }
+
+    #[test]
+    fn extracts_many_regular_files_with_contents_and_masked_modes() {
+        const FILE_COUNT: usize = 120;
+        let raw_modes = [0o4755u32, 0o2644, 0o1750, 0o0640, 0o0755];
+
+        let archive = build_tar_gz(|b| {
+            for i in 0..FILE_COUNT {
+                let body = format!("payload-{i:04}-{}", "a".repeat((i % 17) * 16));
+                let mut h = Header::new_gnu();
+                h.set_size(body.len() as u64);
+                h.set_mode(raw_modes[i % raw_modes.len()]);
+                h.set_cksum();
+                b.append_data(
+                    &mut h,
+                    format!("sub_{}/file_{i:04}.txt", i % 6),
+                    body.as_bytes(),
+                )
+                .unwrap();
+            }
+        });
+
+        let tmp = tempfile::tempdir().unwrap();
+        let count =
+            extract_tar_gz_hardened(&archive[..], tmp.path(), ExtractLimits::default()).unwrap();
+        assert_eq!(count, FILE_COUNT);
+
+        for i in 0..FILE_COUNT {
+            let path = tmp.path().join(format!("sub_{}/file_{i:04}.txt", i % 6));
+            let expected_body = format!("payload-{i:04}-{}", "a".repeat((i % 17) * 16));
+            let actual_body = fs::read_to_string(&path).unwrap();
+            assert_eq!(actual_body, expected_body);
+
+            let actual_mode = fs::metadata(&path).unwrap().permissions().mode() & 0o7777;
+            let expected_mode = raw_modes[i % raw_modes.len()] & 0o0777;
+            assert_eq!(actual_mode, expected_mode);
+        }
     }
 }

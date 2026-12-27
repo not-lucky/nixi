@@ -4,12 +4,15 @@
 //! full HTTP client stack, enforcing full certificate-chain and hostname verification on every
 //! connection and redirect hop.
 
+use std::collections::{HashMap, VecDeque};
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
+#[cfg(unix)]
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Once};
-use std::time::{Duration, Instant};
+use std::sync::{Arc, Mutex, MutexGuard, Once, OnceLock};
+use std::time::{Duration, Instant, SystemTime};
 
 use nixi_core::nixbase32::base64_encode;
 use rustls::{ClientConfig, ClientConnection, RootCertStore, StreamOwned};
@@ -28,6 +31,11 @@ pub const UPDATE_MANIFEST_TIMEOUT: Duration = Duration::from_secs(15);
 pub const UPDATE_DOWNLOAD_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 
 const MAX_REDIRECT_HOPS: usize = 5;
+const MAX_TRAILER_BYTES: usize = 16 * 1024;
+const MAX_CA_CACHE_ENTRIES: usize = 64;
+const DEFAULT_MAX_IDLE_PER_ORIGIN: usize = 16;
+const DEFAULT_MAX_IDLE_TOTAL: usize = 64;
+const DEFAULT_IDLE_TTL: Duration = Duration::from_secs(60);
 
 /// Canonical host Linux CA trust store locations probed when `NIX_SSL_CERT_FILE`/`SSL_CERT_FILE` are unset.
 const HOST_CA_CANDIDATES: [&str; 4] = [
@@ -214,10 +222,21 @@ pub enum HttpsGetError {
 
 /// Streaming HTTPS response body that owns its `BufReader<StreamOwned<...>>` so zero buffered
 /// bytes are discarded after header parsing.
+///
+/// For keep-alive responses framed with `Content-Length` or `Transfer-Encoding: chunked`, the
+/// underlying TLS socket is returned to the originating [`HttpsClient`] pool only when the body is
+/// read cleanly to EOF with zero buffered trailing bytes. Dropping the stream early, encountering
+/// an I/O error, or reading an `UntilEof` body closes and discards the socket.
 pub struct HttpsResponseStream {
     pub status: u16,
     pub content_length: Option<u64>,
     body: HttpsBodyKind,
+    pool_return: Option<PoolReturn>,
+}
+
+struct PoolReturn {
+    pool: Arc<ConnectionPool>,
+    key: PoolKey,
 }
 
 enum HttpsBodyKind {
@@ -228,11 +247,34 @@ enum HttpsBodyKind {
     Chunked {
         reader: BufReader<StreamOwned<ClientConnection, TcpStream>>,
         chunk_remaining: usize,
-        done: bool,
     },
     UntilEof {
         reader: BufReader<StreamOwned<ClientConnection, TcpStream>>,
     },
+    Done,
+}
+
+impl HttpsResponseStream {
+    fn finish_and_maybe_return(&mut self) {
+        let prev = std::mem::replace(&mut self.body, HttpsBodyKind::Done);
+        let Some(ret) = self.pool_return.take() else {
+            return;
+        };
+        let reader = match prev {
+            HttpsBodyKind::ContentLength { reader, .. } | HttpsBodyKind::Chunked { reader, .. } => {
+                reader
+            }
+            HttpsBodyKind::UntilEof { .. } | HttpsBodyKind::Done => return,
+        };
+        // Only pool sockets with zero unexpected trailing bytes left in the read buffer.
+        if reader.buffer().is_empty() {
+            ret.pool.put(ret.key, reader.into_inner());
+        }
+    }
+
+    fn discard_pool_return(&mut self) {
+        self.pool_return = None;
+    }
 }
 
 impl Read for HttpsResponseStream {
@@ -241,48 +283,118 @@ impl Read for HttpsResponseStream {
             return Ok(0);
         }
         match &mut self.body {
+            HttpsBodyKind::Done => Ok(0),
             HttpsBodyKind::ContentLength { reader, remaining } => {
                 if *remaining == 0 {
+                    self.finish_and_maybe_return();
                     return Ok(0);
                 }
                 let max_read = (buf.len() as u64).min(*remaining) as usize;
-                let n = reader.read(&mut buf[..max_read])?;
+                let n = match reader.read(&mut buf[..max_read]) {
+                    Ok(n) => n,
+                    Err(e) => {
+                        self.discard_pool_return();
+                        return Err(e);
+                    }
+                };
+                if n == 0 {
+                    // Premature EOF before declared Content-Length: never reuse this socket.
+                    self.discard_pool_return();
+                    self.body = HttpsBodyKind::Done;
+                    return Ok(0);
+                }
                 *remaining = remaining.saturating_sub(n as u64);
+                if *remaining == 0 {
+                    self.finish_and_maybe_return();
+                }
                 Ok(n)
             }
             HttpsBodyKind::UntilEof { reader } => reader.read(buf),
             HttpsBodyKind::Chunked {
                 reader,
                 chunk_remaining,
-                done,
             } => {
-                if *done {
-                    return Ok(0);
-                }
                 if *chunk_remaining == 0 {
                     let mut size_line = String::new();
-                    let n = reader.read_line(&mut size_line)?;
+                    let n = match reader.read_line(&mut size_line) {
+                        Ok(n) => n,
+                        Err(e) => {
+                            self.discard_pool_return();
+                            return Err(e);
+                        }
+                    };
                     if n == 0 {
-                        *done = true;
+                        // Premature EOF before terminating 0-length chunk.
+                        self.discard_pool_return();
+                        self.body = HttpsBodyKind::Done;
                         return Ok(0);
                     }
                     let hex_part = size_line.split(';').next().unwrap_or("").trim();
-                    let size = usize::from_str_radix(hex_part, 16).map_err(|_| {
-                        io::Error::new(io::ErrorKind::InvalidData, "invalid HTTP chunk size")
-                    })?;
+                    let Ok(size) = usize::from_str_radix(hex_part, 16) else {
+                        self.discard_pool_return();
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "invalid HTTP chunk size",
+                        ));
+                    };
                     if size == 0 {
-                        *done = true;
+                        // Drain optional chunked trailer headers up to the final empty line so
+                        // the socket is cleanly positioned for a subsequent HTTP/1.1 request.
+                        let mut trailer = String::new();
+                        let mut trailer_bytes = 0usize;
+                        let mut clean_end = false;
+                        loop {
+                            trailer.clear();
+                            let tn = match reader.read_line(&mut trailer) {
+                                Ok(tn) => tn,
+                                Err(e) => {
+                                    self.discard_pool_return();
+                                    return Err(e);
+                                }
+                            };
+                            trailer_bytes += tn;
+                            if tn == 0 || trailer_bytes > MAX_TRAILER_BYTES {
+                                break;
+                            }
+                            if trailer == "\r\n" || trailer == "\n" {
+                                clean_end = true;
+                                break;
+                            }
+                        }
+                        if clean_end {
+                            self.finish_and_maybe_return();
+                        } else {
+                            self.discard_pool_return();
+                            self.body = HttpsBodyKind::Done;
+                        }
                         return Ok(0);
                     }
                     *chunk_remaining = size;
                 }
                 let max_read = buf.len().min(*chunk_remaining);
-                let n = reader.read(&mut buf[..max_read])?;
+                let n = match reader.read(&mut buf[..max_read]) {
+                    Ok(n) => n,
+                    Err(e) => {
+                        self.discard_pool_return();
+                        return Err(e);
+                    }
+                };
+                if n == 0 {
+                    // Premature EOF mid-chunk.
+                    self.discard_pool_return();
+                    self.body = HttpsBodyKind::Done;
+                    return Ok(0);
+                }
                 *chunk_remaining = chunk_remaining.saturating_sub(n);
                 if *chunk_remaining == 0 {
                     // Consume trailing CRLF after chunk body.
                     let mut crlf = String::new();
-                    let _ = reader.read_line(&mut crlf);
+                    match reader.read_line(&mut crlf) {
+                        Ok(rn) if rn > 0 && (crlf == "\r\n" || crlf == "\n") => {}
+                        _ => {
+                            self.discard_pool_return();
+                        }
+                    }
                 }
                 Ok(n)
             }
@@ -333,6 +445,601 @@ fn parse_https_url(url: &str) -> Result<ParsedHttpsUrl<'_>, String> {
     Ok(ParsedHttpsUrl { host, port, path })
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct CaBundleFingerprint {
+    len: u64,
+    modified: Option<SystemTime>,
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+    #[cfg(unix)]
+    ctime: i64,
+    #[cfg(unix)]
+    ctime_nsec: i64,
+}
+
+impl CaBundleFingerprint {
+    fn from_path(path: &Path) -> Result<Self, String> {
+        let meta = std::fs::metadata(path)
+            .map_err(|e| format!("cannot open CA bundle '{}': {e}", path.display()))?;
+        Ok(Self {
+            len: meta.len(),
+            modified: meta.modified().ok(),
+            #[cfg(unix)]
+            dev: meta.dev(),
+            #[cfg(unix)]
+            ino: meta.ino(),
+            #[cfg(unix)]
+            ctime: meta.ctime(),
+            #[cfg(unix)]
+            ctime_nsec: meta.ctime_nsec(),
+        })
+    }
+}
+
+type CaConfigCacheMap = HashMap<PathBuf, (CaBundleFingerprint, Arc<ClientConfig>)>;
+
+static CLIENT_CONFIG_CACHE: OnceLock<Mutex<CaConfigCacheMap>> = OnceLock::new();
+
+#[cfg(test)]
+static CA_BUNDLE_PARSE_COUNTS: OnceLock<Mutex<HashMap<PathBuf, usize>>> = OnceLock::new();
+
+fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    match mutex.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    }
+}
+
+fn load_cached_client_config(
+    ca_bundle_path: &Path,
+) -> Result<(Arc<ClientConfig>, CaBundleFingerprint), String> {
+    ensure_ring_provider();
+    let fingerprint = CaBundleFingerprint::from_path(ca_bundle_path)?;
+    let cache = CLIENT_CONFIG_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    {
+        let guard = lock_unpoisoned(cache);
+        if let Some((cached_fp, cfg)) = guard.get(ca_bundle_path)
+            && *cached_fp == fingerprint
+        {
+            return Ok((Arc::clone(cfg), fingerprint));
+        }
+    }
+
+    let root_store = load_root_store(ca_bundle_path)?;
+    #[cfg(test)]
+    {
+        let counts = CA_BUNDLE_PARSE_COUNTS.get_or_init(|| Mutex::new(HashMap::new()));
+        let mut guard = lock_unpoisoned(counts);
+        *guard.entry(ca_bundle_path.to_path_buf()).or_insert(0) += 1;
+    }
+
+    let cfg = Arc::new(
+        ClientConfig::builder()
+            .with_root_certificates(root_store)
+            .with_no_client_auth(),
+    );
+
+    let mut guard = lock_unpoisoned(cache);
+    if guard.len() >= MAX_CA_CACHE_ENTRIES && !guard.contains_key(ca_bundle_path) {
+        guard.clear();
+    }
+    guard.insert(
+        ca_bundle_path.to_path_buf(),
+        (fingerprint.clone(), Arc::clone(&cfg)),
+    );
+    Ok((cfg, fingerprint))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum ProxyMode {
+    Direct,
+    HttpProxy(String),
+}
+
+impl ProxyMode {
+    fn from_env_for_host(proxy_env: &ProxyEnv, host: &str) -> Self {
+        if !proxy_env.bypasses_host(host)
+            && let Some(proxy_url) = proxy_env
+                .https_proxy
+                .as_deref()
+                .or(proxy_env.http_proxy.as_deref())
+        {
+            Self::HttpProxy(proxy_url.to_string())
+        } else {
+            Self::Direct
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct PoolKey {
+    host: String,
+    port: u16,
+    proxy_mode: ProxyMode,
+    ca_bundle_path: PathBuf,
+    ca_fingerprint: CaBundleFingerprint,
+}
+
+struct PooledStream {
+    stream: StreamOwned<ClientConnection, TcpStream>,
+    idle_since: Instant,
+}
+
+struct ConnectionPool {
+    max_idle_per_origin: usize,
+    max_idle_total: usize,
+    idle_ttl: Duration,
+    entries: Mutex<HashMap<PoolKey, VecDeque<PooledStream>>>,
+}
+
+impl ConnectionPool {
+    fn new(max_idle_per_origin: usize, max_idle_total: usize, idle_ttl: Duration) -> Self {
+        Self {
+            max_idle_per_origin,
+            max_idle_total,
+            idle_ttl,
+            entries: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn take(&self, key: &PoolKey) -> Option<StreamOwned<ClientConnection, TcpStream>> {
+        if self.max_idle_per_origin == 0 {
+            return None;
+        }
+        let now = Instant::now();
+        let mut map = lock_unpoisoned(&self.entries);
+        let queue = map.get_mut(key)?;
+        while let Some(front) = queue.front() {
+            if now.saturating_duration_since(front.idle_since) > self.idle_ttl {
+                queue.pop_front();
+            } else {
+                break;
+            }
+        }
+        // Pop LIFO so the warmest socket is reused first while older sockets age out.
+        let picked = queue.pop_back().map(|p| p.stream);
+        if queue.is_empty() {
+            map.remove(key);
+        }
+        picked
+    }
+
+    fn put(&self, key: PoolKey, stream: StreamOwned<ClientConnection, TcpStream>) {
+        if self.max_idle_per_origin == 0 || self.max_idle_total == 0 {
+            return;
+        }
+        let now = Instant::now();
+        let mut map = lock_unpoisoned(&self.entries);
+
+        // Prune expired entries for this origin first.
+        if let Some(queue) = map.get_mut(&key) {
+            while let Some(front) = queue.front() {
+                if now.saturating_duration_since(front.idle_since) > self.idle_ttl {
+                    queue.pop_front();
+                } else {
+                    break;
+                }
+            }
+        }
+
+        let queue = map.entry(key).or_default();
+        while queue.len() >= self.max_idle_per_origin {
+            queue.pop_front();
+        }
+        queue.push_back(PooledStream {
+            stream,
+            idle_since: now,
+        });
+
+        let mut total: usize = map.values().map(VecDeque::len).sum();
+        if total > self.max_idle_total {
+            // Evict expired entries globally before evicting the oldest live idle socket.
+            map.retain(|_, q| {
+                while let Some(front) = q.front() {
+                    if now.saturating_duration_since(front.idle_since) > self.idle_ttl {
+                        q.pop_front();
+                    } else {
+                        break;
+                    }
+                }
+                !q.is_empty()
+            });
+            total = map.values().map(VecDeque::len).sum();
+            while total > self.max_idle_total {
+                let oldest_key = map
+                    .iter()
+                    .filter_map(|(k, q)| q.front().map(|p| (k.clone(), p.idle_since)))
+                    .min_by_key(|(_, ts)| *ts)
+                    .map(|(k, _)| k);
+                let Some(evict_key) = oldest_key else {
+                    break;
+                };
+                if let Some(q) = map.get_mut(&evict_key) {
+                    q.pop_front();
+                    total = total.saturating_sub(1);
+                    if q.is_empty() {
+                        map.remove(&evict_key);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Thread-safe strict-TLS HTTP/1.1 client with cached `rustls::ClientConfig` loading and
+/// bounded per-origin keep-alive connection pooling.
+#[derive(Clone)]
+pub struct HttpsClient {
+    pool: Arc<ConnectionPool>,
+}
+
+impl std::fmt::Debug for HttpsClient {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HttpsClient")
+            .field("max_idle_per_origin", &self.pool.max_idle_per_origin)
+            .field("idle_ttl", &self.pool.idle_ttl)
+            .finish()
+    }
+}
+
+impl Default for HttpsClient {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl HttpsClient {
+    /// Creates a new [`HttpsClient`] with default per-origin pool limits (16 idle sockets per
+    /// origin, 60 s idle TTL).
+    #[must_use]
+    pub fn new() -> Self {
+        Self::with_pool_config(DEFAULT_MAX_IDLE_PER_ORIGIN, DEFAULT_IDLE_TTL)
+    }
+
+    /// Creates a new [`HttpsClient`] with explicit per-origin idle socket capacity and idle TTL.
+    #[must_use]
+    pub fn with_pool_config(max_idle_per_origin: usize, idle_ttl: Duration) -> Self {
+        let max_idle_total = DEFAULT_MAX_IDLE_TOTAL.max(max_idle_per_origin);
+        Self {
+            pool: Arc::new(ConnectionPool::new(
+                max_idle_per_origin,
+                max_idle_total,
+                idle_ttl,
+            )),
+        }
+    }
+
+    /// Performs a strict-TLS HTTP/1.1 `GET` using pooled keep-alive connections and cached
+    /// `ClientConfig` verification, following up to 5 HTTPS-only redirects.
+    pub fn get_stream(
+        &self,
+        url: &str,
+        ca_bundle_path: Option<&Path>,
+        connect_timeout: Duration,
+        idle_read_timeout: Duration,
+    ) -> Result<HttpsResponseStream, HttpsGetError> {
+        ensure_ring_provider();
+
+        let Some(ca_path) = ca_bundle_path else {
+            return Err(HttpsGetError::TlsVerificationFailed(
+                "no CA certificate bundle found; set SSL_CERT_FILE or NIX_SSL_CERT_FILE"
+                    .to_string(),
+            ));
+        };
+        let (client_cfg, ca_fingerprint) =
+            load_cached_client_config(ca_path).map_err(HttpsGetError::TlsVerificationFailed)?;
+
+        let mut current_url = url.to_string();
+        let proxy_env = ProxyEnv::from_env();
+
+        for _hop in 0..=MAX_REDIRECT_HOPS {
+            let parsed =
+                parse_https_url(&current_url).map_err(HttpsGetError::TlsVerificationFailed)?;
+            let proxy_mode = ProxyMode::from_env_for_host(&proxy_env, parsed.host);
+            let pool_key = PoolKey {
+                host: parsed.host.to_ascii_lowercase(),
+                port: parsed.port,
+                proxy_mode: proxy_mode.clone(),
+                ca_bundle_path: ca_path.to_path_buf(),
+                ca_fingerprint: ca_fingerprint.clone(),
+            };
+
+            let req = format!(
+                "GET {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: nixi/{}\r\nAccept-Encoding: identity\r\nConnection: keep-alive\r\n\r\n",
+                parsed.path,
+                parsed.host,
+                env!("CARGO_PKG_VERSION")
+            );
+
+            let (mut reader, status_line) = send_get_and_read_status_line(
+                &self.pool,
+                &pool_key,
+                &client_cfg,
+                parsed.host,
+                parsed.port,
+                &proxy_mode,
+                connect_timeout,
+                idle_read_timeout,
+                req.as_bytes(),
+            )?;
+
+            let status = parse_http_status(&status_line).ok_or_else(|| {
+                HttpsGetError::Network(format!(
+                    "unexpected HTTP response: '{}'",
+                    status_line.trim()
+                ))
+            })?;
+            let is_http_1_1 = status_line.starts_with("HTTP/1.1");
+
+            let mut content_length: Option<u64> = None;
+            let mut chunked = false;
+            let mut location: Option<String> = None;
+            let mut saw_connection_close = false;
+            let mut saw_connection_keep_alive = false;
+            let mut hdr_bytes = 0usize;
+            let mut line = String::new();
+            loop {
+                line.clear();
+                let n = reader
+                    .read_line(&mut line)
+                    .map_err(|e| classify_io_get_error(&e))?;
+                hdr_bytes += n;
+                if hdr_bytes > 32 * 1024 {
+                    return Err(HttpsGetError::Network(
+                        "HTTP response headers exceeded 32 KiB limit".to_string(),
+                    ));
+                }
+                if n == 0 || line == "\r\n" || line == "\n" {
+                    break;
+                }
+                if let Some((k, v)) = line.split_once(':') {
+                    let k_low = k.trim().to_ascii_lowercase();
+                    let v_trim = v.trim();
+                    match k_low.as_str() {
+                        "content-length" => {
+                            content_length = v_trim.parse::<u64>().ok();
+                        }
+                        "transfer-encoding" => {
+                            if v_trim.to_ascii_lowercase().contains("chunked") {
+                                chunked = true;
+                            }
+                        }
+                        "location" => {
+                            location = Some(v_trim.to_string());
+                        }
+                        "connection" => {
+                            for token in v_trim.split(',').map(|t| t.trim().to_ascii_lowercase()) {
+                                if token == "close" {
+                                    saw_connection_close = true;
+                                } else if token == "keep-alive" {
+                                    saw_connection_keep_alive = true;
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+
+            let can_keep_alive = if saw_connection_close {
+                false
+            } else if is_http_1_1 {
+                true
+            } else {
+                saw_connection_keep_alive
+            };
+
+            if matches!(status, 301 | 302 | 303 | 307 | 308) {
+                if can_keep_alive
+                    && !chunked
+                    && content_length == Some(0)
+                    && reader.buffer().is_empty()
+                {
+                    self.pool.put(pool_key, reader.into_inner());
+                }
+                let Some(loc) = location else {
+                    return Err(HttpsGetError::HttpStatus(status));
+                };
+                if !loc.starts_with("https://") {
+                    return Err(HttpsGetError::TlsVerificationFailed(format!(
+                        "refusing non-HTTPS redirect to '{loc}'"
+                    )));
+                }
+                current_url = loc;
+                continue;
+            }
+
+            if !(200..300).contains(&status) {
+                if can_keep_alive
+                    && !chunked
+                    && content_length == Some(0)
+                    && reader.buffer().is_empty()
+                {
+                    self.pool.put(pool_key, reader.into_inner());
+                }
+                return Err(HttpsGetError::HttpStatus(status));
+            }
+
+            let (body, pool_return) = if chunked {
+                let pr = can_keep_alive.then(|| PoolReturn {
+                    pool: Arc::clone(&self.pool),
+                    key: pool_key,
+                });
+                (
+                    HttpsBodyKind::Chunked {
+                        reader,
+                        chunk_remaining: 0,
+                    },
+                    pr,
+                )
+            } else if let Some(len) = content_length {
+                if len == 0 {
+                    if can_keep_alive && reader.buffer().is_empty() {
+                        self.pool.put(pool_key, reader.into_inner());
+                    }
+                    (HttpsBodyKind::Done, None)
+                } else {
+                    let pr = can_keep_alive.then(|| PoolReturn {
+                        pool: Arc::clone(&self.pool),
+                        key: pool_key,
+                    });
+                    (
+                        HttpsBodyKind::ContentLength {
+                            reader,
+                            remaining: len,
+                        },
+                        pr,
+                    )
+                }
+            } else {
+                (HttpsBodyKind::UntilEof { reader }, None)
+            };
+
+            return Ok(HttpsResponseStream {
+                status,
+                content_length,
+                body,
+                pool_return,
+            });
+        }
+
+        Err(HttpsGetError::Network(
+            "too many HTTPS redirects (max 5)".to_string(),
+        ))
+    }
+
+    /// Fetches a bounded strict-TLS HTTPS response body into memory using this client's pool.
+    pub fn get_bytes(
+        &self,
+        url: &str,
+        ca_bundle_path: Option<&Path>,
+        connect_timeout: Duration,
+        idle_read_timeout: Duration,
+        max_bytes: usize,
+    ) -> Result<Vec<u8>, HttpsGetError> {
+        let mut stream =
+            self.get_stream(url, ca_bundle_path, connect_timeout, idle_read_timeout)?;
+        let mut out = Vec::new();
+        let mut buf = [0u8; 8192];
+        loop {
+            let n = stream
+                .read(&mut buf)
+                .map_err(|e| classify_io_get_error(&e))?;
+            if n == 0 {
+                break;
+            }
+            if out.len().saturating_add(n) > max_bytes {
+                return Err(HttpsGetError::Network(format!(
+                    "HTTPS response exceeded maximum allowed size ({max_bytes} bytes)"
+                )));
+            }
+            out.extend_from_slice(&buf[..n]);
+        }
+        Ok(out)
+    }
+}
+
+static DEFAULT_HTTPS_CLIENT: OnceLock<HttpsClient> = OnceLock::new();
+
+fn default_https_client() -> &'static HttpsClient {
+    DEFAULT_HTTPS_CLIENT.get_or_init(HttpsClient::new)
+}
+
+fn is_retryable_stale_error(err: &io::Error) -> bool {
+    !matches!(
+        err.kind(),
+        io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+    )
+}
+
+fn dial_tls_stream(
+    client_cfg: &Arc<ClientConfig>,
+    host: &str,
+    port: u16,
+    proxy_mode: &ProxyMode,
+    connect_timeout: Duration,
+    idle_read_timeout: Duration,
+) -> Result<StreamOwned<ClientConnection, TcpStream>, HttpsGetError> {
+    let server_name = ServerName::try_from(host.to_string())
+        .map_err(|e| HttpsGetError::TlsVerificationFailed(format!("invalid TLS host: {e}")))?;
+
+    let connect_deadline = Instant::now() + connect_timeout;
+    let tcp = match proxy_mode {
+        ProxyMode::HttpProxy(proxy_url) => {
+            connect_via_http_proxy(proxy_url, host, port, connect_deadline)?
+        }
+        ProxyMode::Direct => connect_tcp_bounded(host, port, connect_deadline)?,
+    };
+
+    // Reset socket timeouts to the full idle read timeout for TLS handshake + body reads.
+    let _ = tcp.set_read_timeout(Some(idle_read_timeout));
+    let _ = tcp.set_write_timeout(Some(idle_read_timeout));
+
+    let conn = ClientConnection::new(Arc::clone(client_cfg), server_name)
+        .map_err(|e| HttpsGetError::TlsVerificationFailed(e.to_string()))?;
+    Ok(StreamOwned::new(conn, tcp))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn send_get_and_read_status_line(
+    pool: &ConnectionPool,
+    pool_key: &PoolKey,
+    client_cfg: &Arc<ClientConfig>,
+    host: &str,
+    port: u16,
+    proxy_mode: &ProxyMode,
+    connect_timeout: Duration,
+    idle_read_timeout: Duration,
+    request_bytes: &[u8],
+) -> Result<(BufReader<StreamOwned<ClientConnection, TcpStream>>, String), HttpsGetError> {
+    let mut attempt_reused = pool.take(pool_key);
+    for _attempt in 0..2 {
+        let (mut tls, reused) = if let Some(pooled) = attempt_reused.take() {
+            // Reset socket timeouts to idle_read_timeout before every request on pooled sockets.
+            let _ = pooled.sock.set_read_timeout(Some(idle_read_timeout));
+            let _ = pooled.sock.set_write_timeout(Some(idle_read_timeout));
+            (pooled, true)
+        } else {
+            let fresh = dial_tls_stream(
+                client_cfg,
+                host,
+                port,
+                proxy_mode,
+                connect_timeout,
+                idle_read_timeout,
+            )?;
+            (fresh, false)
+        };
+
+        if let Err(e) = tls.write_all(request_bytes).and_then(|()| tls.flush()) {
+            if reused && is_retryable_stale_error(&e) {
+                continue;
+            }
+            return Err(classify_io_get_error(&e));
+        }
+
+        let mut reader = BufReader::new(tls);
+        let mut status_line = String::new();
+        match reader.read_line(&mut status_line) {
+            Ok(0) if reused => {
+                // Server closed the idle socket before sending any status byte; retry once.
+                continue;
+            }
+            Ok(_) => return Ok((reader, status_line)),
+            Err(e) if reused && status_line.is_empty() && is_retryable_stale_error(&e) => {
+                continue;
+            }
+            Err(e) => return Err(classify_io_get_error(&e)),
+        }
+    }
+
+    Err(HttpsGetError::Network(
+        "failed to send HTTPS request after stale socket retry".to_string(),
+    ))
+}
+
 fn load_root_store(ca_bundle_path: &Path) -> Result<RootCertStore, String> {
     let file = File::open(ca_bundle_path)
         .map_err(|e| format!("cannot open CA bundle '{}': {e}", ca_bundle_path.display()))?;
@@ -380,6 +1087,7 @@ fn connect_tcp_bounded(
         };
         match TcpStream::connect_timeout(&addr, remaining) {
             Ok(stream) => {
+                let _ = stream.set_nodelay(true);
                 let _ = stream.set_read_timeout(Some(remaining));
                 let _ = stream.set_write_timeout(Some(remaining));
                 return Ok(stream);
@@ -469,151 +1177,7 @@ pub fn https_get_stream(
     connect_timeout: Duration,
     idle_read_timeout: Duration,
 ) -> Result<HttpsResponseStream, HttpsGetError> {
-    ensure_ring_provider();
-
-    let Some(ca_path) = ca_bundle_path else {
-        return Err(HttpsGetError::TlsVerificationFailed(
-            "no CA certificate bundle found; set SSL_CERT_FILE or NIX_SSL_CERT_FILE".to_string(),
-        ));
-    };
-    let root_store = load_root_store(ca_path).map_err(HttpsGetError::TlsVerificationFailed)?;
-    let client_cfg = Arc::new(
-        ClientConfig::builder()
-            .with_root_certificates(root_store)
-            .with_no_client_auth(),
-    );
-
-    let mut current_url = url.to_string();
-    let proxy_env = ProxyEnv::from_env();
-
-    for _hop in 0..=MAX_REDIRECT_HOPS {
-        let parsed = parse_https_url(&current_url).map_err(HttpsGetError::TlsVerificationFailed)?;
-        let server_name = ServerName::try_from(parsed.host.to_string())
-            .map_err(|e| HttpsGetError::TlsVerificationFailed(format!("invalid TLS host: {e}")))?;
-
-        let connect_deadline = Instant::now() + connect_timeout;
-        let tcp = if !proxy_env.bypasses_host(parsed.host)
-            && let Some(proxy_url) = proxy_env
-                .https_proxy
-                .as_deref()
-                .or(proxy_env.http_proxy.as_deref())
-        {
-            connect_via_http_proxy(proxy_url, parsed.host, parsed.port, connect_deadline)?
-        } else {
-            connect_tcp_bounded(parsed.host, parsed.port, connect_deadline)?
-        };
-
-        // Reset socket timeouts to the full idle read timeout for TLS handshake + body reads.
-        let _ = tcp.set_read_timeout(Some(idle_read_timeout));
-        let _ = tcp.set_write_timeout(Some(idle_read_timeout));
-
-        let conn = ClientConnection::new(Arc::clone(&client_cfg), server_name)
-            .map_err(|e| HttpsGetError::TlsVerificationFailed(e.to_string()))?;
-        let mut tls = StreamOwned::new(conn, tcp);
-
-        let req = format!(
-            "GET {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: nixi/{}\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n",
-            parsed.path,
-            parsed.host,
-            env!("CARGO_PKG_VERSION")
-        );
-        tls.write_all(req.as_bytes())
-            .and_then(|()| tls.flush())
-            .map_err(|e| classify_io_get_error(&e))?;
-
-        let mut reader = BufReader::new(tls);
-        let mut status_line = String::new();
-        reader
-            .read_line(&mut status_line)
-            .map_err(|e| classify_io_get_error(&e))?;
-        let status = parse_http_status(&status_line).ok_or_else(|| {
-            HttpsGetError::Network(format!(
-                "unexpected HTTP response: '{}'",
-                status_line.trim()
-            ))
-        })?;
-
-        let mut content_length: Option<u64> = None;
-        let mut chunked = false;
-        let mut location: Option<String> = None;
-        let mut hdr_bytes = 0usize;
-        let mut line = String::new();
-        loop {
-            line.clear();
-            let n = reader
-                .read_line(&mut line)
-                .map_err(|e| classify_io_get_error(&e))?;
-            hdr_bytes += n;
-            if hdr_bytes > 32 * 1024 {
-                return Err(HttpsGetError::Network(
-                    "HTTP response headers exceeded 32 KiB limit".to_string(),
-                ));
-            }
-            if n == 0 || line == "\r\n" || line == "\n" {
-                break;
-            }
-            if let Some((k, v)) = line.split_once(':') {
-                let k_low = k.trim().to_ascii_lowercase();
-                let v_trim = v.trim();
-                match k_low.as_str() {
-                    "content-length" => {
-                        content_length = v_trim.parse::<u64>().ok();
-                    }
-                    "transfer-encoding" => {
-                        if v_trim.to_ascii_lowercase().contains("chunked") {
-                            chunked = true;
-                        }
-                    }
-                    "location" => {
-                        location = Some(v_trim.to_string());
-                    }
-                    _ => {}
-                }
-            }
-        }
-
-        if matches!(status, 301 | 302 | 303 | 307 | 308) {
-            let Some(loc) = location else {
-                return Err(HttpsGetError::HttpStatus(status));
-            };
-            if !loc.starts_with("https://") {
-                return Err(HttpsGetError::TlsVerificationFailed(format!(
-                    "refusing non-HTTPS redirect to '{loc}'"
-                )));
-            }
-            current_url = loc;
-            continue;
-        }
-
-        if !(200..300).contains(&status) {
-            return Err(HttpsGetError::HttpStatus(status));
-        }
-
-        let body = if chunked {
-            HttpsBodyKind::Chunked {
-                reader,
-                chunk_remaining: 0,
-                done: false,
-            }
-        } else if let Some(len) = content_length {
-            HttpsBodyKind::ContentLength {
-                reader,
-                remaining: len,
-            }
-        } else {
-            HttpsBodyKind::UntilEof { reader }
-        };
-
-        return Ok(HttpsResponseStream {
-            status,
-            content_length,
-            body,
-        });
-    }
-
-    Err(HttpsGetError::Network(
-        "too many HTTPS redirects (max 5)".to_string(),
-    ))
+    default_https_client().get_stream(url, ca_bundle_path, connect_timeout, idle_read_timeout)
 }
 
 /// Fetches a bounded strict-TLS HTTPS response body into memory (e.g., manifests, signatures, narinfos).
@@ -624,24 +1188,13 @@ pub fn https_get_bytes(
     idle_read_timeout: Duration,
     max_bytes: usize,
 ) -> Result<Vec<u8>, HttpsGetError> {
-    let mut stream = https_get_stream(url, ca_bundle_path, connect_timeout, idle_read_timeout)?;
-    let mut out = Vec::new();
-    let mut buf = [0u8; 8192];
-    loop {
-        let n = stream
-            .read(&mut buf)
-            .map_err(|e| classify_io_get_error(&e))?;
-        if n == 0 {
-            break;
-        }
-        if out.len().saturating_add(n) > max_bytes {
-            return Err(HttpsGetError::Network(format!(
-                "HTTPS response exceeded maximum allowed size ({max_bytes} bytes)"
-            )));
-        }
-        out.extend_from_slice(&buf[..n]);
-    }
-    Ok(out)
+    default_https_client().get_bytes(
+        url,
+        ca_bundle_path,
+        connect_timeout,
+        idle_read_timeout,
+        max_bytes,
+    )
 }
 
 /// Performs a strict-TLS HTTPS `HEAD` request to `url` bounded by `timeout`.
@@ -666,16 +1219,10 @@ pub fn probe_https_head(
         );
     };
 
-    let root_store = match load_root_store(ca_path) {
-        Ok(s) => s,
+    let (client_cfg, _) = match load_cached_client_config(ca_path) {
+        Ok(cfg) => cfg,
         Err(msg) => return HttpsProbeOutcome::TlsVerificationFailed(msg),
     };
-
-    let client_cfg = Arc::new(
-        ClientConfig::builder()
-            .with_root_certificates(root_store)
-            .with_no_client_auth(),
-    );
 
     let server_name = match ServerName::try_from(parsed.host.to_string()) {
         Ok(sn) => sn,
@@ -885,5 +1432,556 @@ mod tests {
         assert_eq!(bytes, b"hello-body!");
 
         handle.join().unwrap();
+    }
+
+    fn ca_parse_count(path: &Path) -> usize {
+        let counts = CA_BUNDLE_PARSE_COUNTS.get_or_init(|| Mutex::new(HashMap::new()));
+        lock_unpoisoned(counts).get(path).copied().unwrap_or(0)
+    }
+
+    struct KeepAliveTestServer {
+        port: u16,
+        ca_path: PathBuf,
+        _dir: tempfile::TempDir,
+        handshakes: Arc<std::sync::atomic::AtomicUsize>,
+        stop: Arc<std::sync::atomic::AtomicBool>,
+        handle: Option<thread::JoinHandle<()>>,
+    }
+
+    impl KeepAliveTestServer {
+        fn start<F>(handler: F) -> Self
+        where
+            F: Fn(
+                    &str,
+                    usize,
+                    &mut rustls::StreamOwned<rustls::ServerConnection, TcpStream>,
+                ) -> bool
+                + Send
+                + Sync
+                + 'static,
+        {
+            ensure_ring_provider();
+            let dir = tempfile::tempdir().unwrap();
+            let mut ca_params = CertificateParams::new(Vec::<String>::new()).unwrap();
+            ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+            let ca_key = KeyPair::generate().unwrap();
+            let ca_cert = ca_params.self_signed(&ca_key).unwrap();
+            let ca_path = dir.path().join("ca.pem");
+            std::fs::write(&ca_path, ca_cert.pem()).unwrap();
+
+            let leaf_params =
+                CertificateParams::new(vec!["localhost".to_string(), "127.0.0.1".to_string()])
+                    .unwrap();
+            let leaf_key = KeyPair::generate().unwrap();
+            let leaf_cert = leaf_params.signed_by(&leaf_key, &ca_cert, &ca_key).unwrap();
+            let cert_chain = vec![CertificateDer::from(leaf_cert.der().to_vec())];
+            let key_der =
+                PrivateKeyDer::from_pem_slice(leaf_key.serialize_pem().as_bytes()).unwrap();
+
+            let server_cfg = Arc::new(
+                ServerConfig::builder()
+                    .with_no_client_auth()
+                    .with_single_cert(cert_chain, key_der)
+                    .unwrap(),
+            );
+
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let handshakes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let hs_bg = Arc::clone(&handshakes);
+            let stop_bg = Arc::clone(&stop);
+            let handler = Arc::new(handler);
+
+            let handle = thread::spawn(move || {
+                let mut workers = Vec::new();
+                for incoming in listener.incoming() {
+                    if stop_bg.load(std::sync::atomic::Ordering::Acquire) {
+                        break;
+                    }
+                    let Ok(tcp) = incoming else {
+                        continue;
+                    };
+                    let conn_id = hs_bg.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1;
+                    let cfg = Arc::clone(&server_cfg);
+                    let h = Arc::clone(&handler);
+                    let stop_w = Arc::clone(&stop_bg);
+                    workers.push(thread::spawn(move || {
+                        let _ = tcp.set_nodelay(true);
+                        let _ = tcp.set_read_timeout(Some(Duration::from_millis(50)));
+                        let _ = tcp.set_write_timeout(Some(Duration::from_secs(3)));
+                        let Ok(conn) = rustls::ServerConnection::new(cfg) else {
+                            return;
+                        };
+                        let mut tls = rustls::StreamOwned::new(conn, tcp);
+                        loop {
+                            if stop_w.load(std::sync::atomic::Ordering::Acquire) {
+                                break;
+                            }
+                            let mut raw = Vec::new();
+                            let mut byte = [0u8; 1];
+                            let mut got_headers = false;
+                            loop {
+                                if stop_w.load(std::sync::atomic::Ordering::Acquire) {
+                                    break;
+                                }
+                                match tls.read(&mut byte) {
+                                    Ok(0) => break,
+                                    Ok(_) => {
+                                        raw.push(byte[0]);
+                                        if raw.ends_with(b"\r\n\r\n") {
+                                            got_headers = true;
+                                            break;
+                                        }
+                                    }
+                                    Err(e)
+                                        if e.kind() == io::ErrorKind::WouldBlock
+                                            || e.kind() == io::ErrorKind::TimedOut =>
+                                    {
+                                        continue;
+                                    }
+                                    Err(_) => break,
+                                }
+                            }
+                            if !got_headers {
+                                break;
+                            }
+                            let req = String::from_utf8_lossy(&raw);
+                            if !h(&req, conn_id, &mut tls) {
+                                break;
+                            }
+                        }
+                    }));
+                }
+                for w in workers {
+                    let _ = w.join();
+                }
+            });
+
+            Self {
+                port,
+                ca_path,
+                _dir: dir,
+                handshakes,
+                stop,
+                handle: Some(handle),
+            }
+        }
+
+        fn handshake_count(&self) -> usize {
+            self.handshakes.load(std::sync::atomic::Ordering::Acquire)
+        }
+    }
+
+    impl Drop for KeepAliveTestServer {
+        fn drop(&mut self) {
+            self.stop.store(true, std::sync::atomic::Ordering::Release);
+            let _ = TcpStream::connect(("127.0.0.1", self.port));
+            if let Some(h) = self.handle.take() {
+                let _ = h.join();
+            }
+        }
+    }
+
+    #[test]
+    fn consecutive_get_bytes_and_get_stream_reuse_one_tls_conn_and_parse_ca_once() {
+        let server = KeepAliveTestServer::start(|req, _conn_id, tls| {
+            if req.starts_with("GET ") {
+                assert!(
+                    req.to_ascii_lowercase().contains("connection: keep-alive"),
+                    "expected Connection: keep-alive header, got: {req}"
+                );
+            }
+            let path = req
+                .lines()
+                .next()
+                .and_then(|l| l.split_whitespace().nth(1))
+                .unwrap_or("/");
+            if path == "/fixed" {
+                let _ = tls.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\nConnection: keep-alive\r\n\r\nfixed-body",
+                );
+            } else if path == "/chunked" {
+                let _ = tls.write_all(
+                    b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: keep-alive\r\n\r\n5\r\nchunk\r\n6\r\n-bytes\r\n0\r\nX-Trailer: ok\r\n\r\n",
+                );
+            } else if path == "/empty" {
+                let _ = tls.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n",
+                );
+            } else {
+                let _ = tls.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: keep-alive\r\n\r\ndone",
+                );
+            }
+            let _ = tls.flush();
+            true
+        });
+
+        let base = format!("https://127.0.0.1:{}", server.port);
+
+        // 1. Free function https_get_bytes (Content-Length)
+        let b1 = https_get_bytes(
+            &format!("{base}/fixed"),
+            Some(&server.ca_path),
+            Duration::from_secs(3),
+            Duration::from_secs(3),
+            1024,
+        )
+        .unwrap();
+        assert_eq!(b1, b"fixed-body");
+
+        // 2. Free function https_get_stream (Chunked with trailer)
+        let mut s2 = https_get_stream(
+            &format!("{base}/chunked"),
+            Some(&server.ca_path),
+            Duration::from_secs(3),
+            Duration::from_secs(3),
+        )
+        .unwrap();
+        let mut b2 = Vec::new();
+        s2.read_to_end(&mut b2).unwrap();
+        assert_eq!(b2, b"chunk-bytes");
+
+        // 3. Free function https_get_bytes (Content-Length: 0)
+        let b3 = https_get_bytes(
+            &format!("{base}/empty"),
+            Some(&server.ca_path),
+            Duration::from_secs(3),
+            Duration::from_secs(3),
+            1024,
+        )
+        .unwrap();
+        assert!(b3.is_empty());
+
+        // 4. Another https_get_bytes reusing the exact same socket
+        let b4 = https_get_bytes(
+            &format!("{base}/final"),
+            Some(&server.ca_path),
+            Duration::from_secs(3),
+            Duration::from_secs(3),
+            1024,
+        )
+        .unwrap();
+        assert_eq!(b4, b"done");
+
+        assert_eq!(
+            server.handshake_count(),
+            1,
+            "expected all 4 consecutive requests to reuse 1 TCP+TLS connection"
+        );
+        assert_eq!(
+            ca_parse_count(&server.ca_path),
+            1,
+            "expected CA bundle to be parsed exactly once"
+        );
+
+        // 5. probe_https_head shares the cached ClientConfig loader without re-parsing.
+        let probe = probe_https_head(
+            &format!("{base}/empty"),
+            Some(&server.ca_path),
+            Duration::from_secs(3),
+        );
+        assert_eq!(probe, HttpsProbeOutcome::Reachable { status: 200 });
+        assert_eq!(
+            ca_parse_count(&server.ca_path),
+            1,
+            "probe_https_head should share cached ClientConfig"
+        );
+
+        // 6. Modifying the CA bundle file metadata invalidates the cache and triggers a re-parse.
+        let mut updated = std::fs::read_to_string(&server.ca_path).unwrap();
+        updated.push('\n');
+        std::fs::write(&server.ca_path, updated).unwrap();
+        let b5 = https_get_bytes(
+            &format!("{base}/final"),
+            Some(&server.ca_path),
+            Duration::from_secs(3),
+            Duration::from_secs(3),
+            1024,
+        )
+        .unwrap();
+        assert_eq!(b5, b"done");
+        assert_eq!(
+            ca_parse_count(&server.ca_path),
+            2,
+            "modified CA bundle should invalidate cached ClientConfig"
+        );
+    }
+
+    #[test]
+    fn stale_pooled_socket_closed_by_server_triggers_single_reconnect() {
+        let (closed_tx, closed_rx) = std::sync::mpsc::channel::<()>();
+        let closed_tx = Mutex::new(Some(closed_tx));
+
+        let server = KeepAliveTestServer::start(move |_req, conn_id, tls| {
+            if conn_id == 1 {
+                // Advertise keep-alive so the client pools the socket, then close it cleanly.
+                let _ = tls.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: keep-alive\r\n\r\nfirst",
+                );
+                let _ = tls.flush();
+                tls.conn.send_close_notify();
+                let _ = tls.flush();
+                let _ = tls.sock.shutdown(std::net::Shutdown::Both);
+                if let Some(tx) = lock_unpoisoned(&closed_tx).take() {
+                    let _ = tx.send(());
+                }
+                false
+            } else {
+                let _ = tls.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\nConnection: keep-alive\r\n\r\nsecond",
+                );
+                let _ = tls.flush();
+                true
+            }
+        });
+
+        let client = HttpsClient::new();
+        let url = format!("https://127.0.0.1:{}/item", server.port);
+
+        let r1 = client
+            .get_bytes(
+                &url,
+                Some(&server.ca_path),
+                Duration::from_secs(3),
+                Duration::from_secs(3),
+                1024,
+            )
+            .unwrap();
+        assert_eq!(r1, b"first");
+        assert_eq!(server.handshake_count(), 1);
+
+        // Wait deterministically until server has closed connection 1.
+        closed_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+
+        let r2 = client
+            .get_bytes(
+                &url,
+                Some(&server.ca_path),
+                Duration::from_secs(3),
+                Duration::from_secs(3),
+                1024,
+            )
+            .unwrap();
+        assert_eq!(r2, b"second");
+        assert_eq!(
+            server.handshake_count(),
+            2,
+            "expected exactly one automatic reconnect on stale socket"
+        );
+    }
+
+    #[test]
+    fn dropping_unread_response_stream_closes_socket_instead_of_pooling_dirty_stream() {
+        let server = KeepAliveTestServer::start(|req, _conn_id, tls| {
+            let path = req
+                .lines()
+                .next()
+                .and_then(|l| l.split_whitespace().nth(1))
+                .unwrap_or("/");
+            if path == "/large" {
+                let body = vec![b'X'; 4096];
+                let hdr = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n",
+                    body.len()
+                );
+                let _ = tls.write_all(hdr.as_bytes());
+                let _ = tls.write_all(&body);
+                let _ = tls.flush();
+                true
+            } else {
+                let _ = tls.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: keep-alive\r\n\r\nclean",
+                );
+                let _ = tls.flush();
+                true
+            }
+        });
+
+        let client = HttpsClient::new();
+        let base = format!("https://127.0.0.1:{}", server.port);
+
+        // Open stream for 4 KiB body and drop it without reading to EOF.
+        {
+            let mut stream = client
+                .get_stream(
+                    &format!("{base}/large"),
+                    Some(&server.ca_path),
+                    Duration::from_secs(3),
+                    Duration::from_secs(3),
+                )
+                .unwrap();
+            let mut partial = [0u8; 8];
+            let n = stream.read(&mut partial).unwrap();
+            assert_eq!(n, 8);
+            assert_eq!(&partial, b"XXXXXXXX");
+            // Drop `stream` with 4088 unread bytes remaining.
+        }
+
+        // Subsequent request must dial a fresh socket and get clean data.
+        let clean = client
+            .get_bytes(
+                &format!("{base}/clean"),
+                Some(&server.ca_path),
+                Duration::from_secs(3),
+                Duration::from_secs(3),
+                1024,
+            )
+            .unwrap();
+        assert_eq!(clean, b"clean");
+        assert_eq!(
+            server.handshake_count(),
+            2,
+            "unread stream must not be returned to the pool"
+        );
+    }
+
+    #[test]
+    fn connection_close_until_eof_and_ttl_eviction_do_not_reuse_sockets() {
+        let server = KeepAliveTestServer::start(|req, _conn_id, tls| {
+            let path = req
+                .lines()
+                .next()
+                .and_then(|l| l.split_whitespace().nth(1))
+                .unwrap_or("/");
+            if path == "/close" {
+                let _ = tls.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nclose",
+                );
+                let _ = tls.flush();
+                false
+            } else if path == "/eof" {
+                let _ = tls.write_all(b"HTTP/1.1 200 OK\r\n\r\nuntil-eof");
+                let _ = tls.flush();
+                tls.conn.send_close_notify();
+                let _ = tls.flush();
+                false
+            } else {
+                let _ = tls.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: keep-alive\r\n\r\nok",
+                );
+                let _ = tls.flush();
+                true
+            }
+        });
+
+        let base = format!("https://127.0.0.1:{}", server.port);
+        let client = HttpsClient::with_pool_config(4, Duration::from_millis(25));
+
+        let b1 = client
+            .get_bytes(
+                &format!("{base}/close"),
+                Some(&server.ca_path),
+                Duration::from_secs(3),
+                Duration::from_secs(3),
+                1024,
+            )
+            .unwrap();
+        assert_eq!(b1, b"close");
+
+        let b2 = client
+            .get_bytes(
+                &format!("{base}/eof"),
+                Some(&server.ca_path),
+                Duration::from_secs(3),
+                Duration::from_secs(3),
+                1024,
+            )
+            .unwrap();
+        assert_eq!(b2, b"until-eof");
+
+        let b3 = client
+            .get_bytes(
+                &format!("{base}/ok"),
+                Some(&server.ca_path),
+                Duration::from_secs(3),
+                Duration::from_secs(3),
+                1024,
+            )
+            .unwrap();
+        assert_eq!(b3, b"ok");
+        assert_eq!(server.handshake_count(), 3);
+
+        // Wait past idle_ttl (25ms) so the pooled socket is evicted.
+        thread::sleep(Duration::from_millis(40));
+
+        let b4 = client
+            .get_bytes(
+                &format!("{base}/ok"),
+                Some(&server.ca_path),
+                Duration::from_secs(3),
+                Duration::from_secs(3),
+                1024,
+            )
+            .unwrap();
+        assert_eq!(b4, b"ok");
+        assert_eq!(
+            server.handshake_count(),
+            4,
+            "expired idle socket should have been evicted"
+        );
+    }
+
+    #[test]
+    fn redirects_enforce_https_only_and_preserve_pooling() {
+        let port_cell = Arc::new(std::sync::atomic::AtomicU16::new(0));
+        let port_bg = Arc::clone(&port_cell);
+        let server = KeepAliveTestServer::start(move |req, _conn_id, tls| {
+            let path = req
+                .lines()
+                .next()
+                .and_then(|l| l.split_whitespace().nth(1))
+                .unwrap_or("/");
+            let p = port_bg.load(std::sync::atomic::Ordering::Acquire);
+            if path == "/redir-https" {
+                let resp = format!(
+                    "HTTP/1.1 302 Found\r\nLocation: https://127.0.0.1:{p}/target\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n"
+                );
+                let _ = tls.write_all(resp.as_bytes());
+            } else if path == "/redir-http" {
+                let resp = format!(
+                    "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{p}/target\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n"
+                );
+                let _ = tls.write_all(resp.as_bytes());
+            } else {
+                let _ = tls.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\nConnection: keep-alive\r\n\r\ntarget",
+                );
+            }
+            let _ = tls.flush();
+            true
+        });
+        port_cell.store(server.port, std::sync::atomic::Ordering::Release);
+
+        let client = HttpsClient::new();
+        let base = format!("https://127.0.0.1:{}", server.port);
+
+        let ok = client
+            .get_bytes(
+                &format!("{base}/redir-https"),
+                Some(&server.ca_path),
+                Duration::from_secs(3),
+                Duration::from_secs(3),
+                1024,
+            )
+            .unwrap();
+        assert_eq!(ok, b"target");
+        assert_eq!(
+            server.handshake_count(),
+            1,
+            "302 Content-Length: 0 redirect to same origin should reuse socket"
+        );
+
+        let err = client
+            .get_bytes(
+                &format!("{base}/redir-http"),
+                Some(&server.ca_path),
+                Duration::from_secs(3),
+                Duration::from_secs(3),
+                1024,
+            )
+            .unwrap_err();
+        assert!(matches!(err, HttpsGetError::TlsVerificationFailed(_)));
     }
 }

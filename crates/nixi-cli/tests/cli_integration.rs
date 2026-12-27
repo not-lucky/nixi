@@ -1000,7 +1000,7 @@ fn gc_pins_flake_roots_sweeps_stale_origins_and_reports_dry_run_and_freed_bytes(
     // Replace runtime/current/bin/nix with a stub handling `develop --profile` and `store gc`.
     let nix_bin = nixi_home.join("runtime/current/bin/nix");
     let stub = format!(
-        "#!/bin/sh\necho \"$*\" >> \"{log}\"\nif [ \"$1\" = \"develop\" ]; then\n  exit 0\nfi\nif [ \"$1\" = \"store\" ] && [ \"$2\" = \"gc\" ]; then\n  if [ \"$3\" = \"--dry-run\" ]; then\n    echo \"/nix/store/zzz999-garbage\"\n    exit 0\n  fi\n  rm -rf /nix/store/zzz999-garbage \"{garbage}\"\n  exit 0\nfi\nexit 1\n",
+        "#!/bin/sh\necho \"$*\" >> \"{log}\"\nif [ \"$1\" = \"develop\" ]; then\n  exit 0\nfi\nif [ \"$1\" = \"store\" ] && [ \"$2\" = \"gc\" ]; then\n  if [ \"$3\" = \"--dry-run\" ]; then\n    echo \"/nix/store/zzz999-garbage\"\n    exit 0\n  fi\n  rm -rf /nix/store/zzz999-garbage \"{garbage}\"\n  echo \"1 store paths deleted, 4.00 KiB freed\"\n  exit 0\nfi\nexit 1\n",
         log = log_file.display(),
         garbage = garbage.display()
     );
@@ -1263,11 +1263,18 @@ fn dev_exec_warm_prepopulates_multiple_flake_refs_for_instant_cache_hits() {
 
     let nix_bin = nixi_home.join("runtime/current/bin/nix");
     let stub = format!(
-        "#!/bin/sh\nif [ \"$1\" = \"print-dev-env\" ]; then\n  c=0\n  [ -f \"{cnt}\" ] && c=$(cat \"{cnt}\")\n  echo $((c + 1)) > \"{cnt}\"\n  echo \"export WARM_REF='$3'\"\n  exit 0\nfi\nexit 1\n",
+        "#!/bin/sh\nif [ \"$1\" = \"print-dev-env\" ]; then\n  printf '%s\\n' \"$3\" >> \"{cnt}\"\n  echo \"export WARM_REF='$3'\"\n  exit 0\nfi\nexit 1\n",
         cnt = counter_file.display()
     );
     fs::write(&nix_bin, stub).unwrap();
     fs::set_permissions(&nix_bin, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let eval_count = || {
+        fs::read_to_string(&counter_file)
+            .unwrap_or_default()
+            .lines()
+            .count()
+    };
 
     // 1. Pre-warm both .#ci and .#formal in one shot (count=2).
     let warm1 = Command::new(NIXI_BIN)
@@ -1294,7 +1301,7 @@ fn dev_exec_warm_prepopulates_multiple_flake_refs_for_instant_cache_hits() {
         warm1_out.contains("dev-exec warm: .#formal (warmed)"),
         "stdout: {warm1_out}"
     );
-    assert_eq!(fs::read_to_string(&counter_file).unwrap().trim(), "2");
+    assert_eq!(eval_count(), 2);
 
     // 2. First real commands for both refs hit cache immediately (count stays 2).
     for flake_ref in [".#ci", ".#formal"] {
@@ -1311,7 +1318,7 @@ fn dev_exec_warm_prepopulates_multiple_flake_refs_for_instant_cache_hits() {
         assert_eq!(out.status.code(), Some(0));
         assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), flake_ref);
     }
-    assert_eq!(fs::read_to_string(&counter_file).unwrap().trim(), "2");
+    assert_eq!(eval_count(), 2);
 
     // 3. Re-running --warm reports cached without re-evaluating; --warm --refresh re-evaluates both (count=4).
     let warm2 = Command::new(NIXI_BIN)
@@ -1333,7 +1340,7 @@ fn dev_exec_warm_prepopulates_multiple_flake_refs_for_instant_cache_hits() {
         warm2_out.contains("dev-exec warm: .#formal (cached)"),
         "stdout: {warm2_out}"
     );
-    assert_eq!(fs::read_to_string(&counter_file).unwrap().trim(), "2");
+    assert_eq!(eval_count(), 2);
 
     let warm3 = Command::new(NIXI_BIN)
         .args(["dev-exec", "--warm", "--refresh", ".#ci", ".#formal"])
@@ -1345,5 +1352,350 @@ fn dev_exec_warm_prepopulates_multiple_flake_refs_for_instant_cache_hits() {
         .output()
         .unwrap();
     assert_eq!(warm3.status.code(), Some(0));
-    assert_eq!(fs::read_to_string(&counter_file).unwrap().trim(), "4");
+    assert_eq!(eval_count(), 4);
+}
+
+#[test]
+fn dev_exec_warm_parallelizes_unique_misses_deduplicates_and_preserves_order() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    let nixi_home = dir.path().join("nixi-home");
+    let cache_home = dir.path().join("cache");
+    let project = dir.path().join("repo");
+    let calls_file = dir.path().join("calls.log");
+    let active_dir = dir.path().join("active");
+    let overlap_marker = dir.path().join("overlapped");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&cache_home).unwrap();
+    fs::create_dir_all(&project).unwrap();
+    fs::create_dir_all(&active_dir).unwrap();
+    fs::write(project.join("flake.nix"), "{ outputs = _: {}; }\n").unwrap();
+    fs::write(project.join("flake.lock"), "{\"version\": 7}\n").unwrap();
+
+    let init = Command::new(NIXI_BIN)
+        .args(["nix", "--version"])
+        .env("HOME", &home)
+        .env("NIXI_HOME", &nixi_home)
+        .env_remove("NIXI_ENGINE")
+        .output()
+        .unwrap();
+    assert_eq!(init.status.code(), Some(0));
+
+    // Stub sleeps longer for earlier refs so workers complete out of order, records concurrent
+    // overlap, emits per-target stderr, and fails on .#fail with exit 42.
+    let nix_bin = nixi_home.join("runtime/current/bin/nix");
+    let stub = format!(
+        "#!/bin/sh\nif [ \"$1\" = \"print-dev-env\" ]; then\n  ref=\"$3\"\n  printf '%s\\n' \"$ref\" >> \"{calls}\"\n  marker=\"{active}/$$\"\n  : > \"$marker\"\n  active_count=$(ls -1 \"{active}\" | wc -l)\n  if [ \"$active_count\" -ge 2 ]; then\n    : > \"{overlap}\"\n  fi\n  case \"$ref\" in\n    .#a) sleep 0.25 ;;\n    .#b) sleep 0.05 ;;\n    .#c) sleep 0.15 ;;\n    .#fail) sleep 0.10 ;;\n  esac\n  rm -f \"$marker\"\n  echo \"warn:$ref\" >&2\n  if [ \"$ref\" = \".#fail\" ]; then\n    exit 42\n  fi\n  echo \"export WARM_REF='$ref'\"\n  exit 0\nfi\nexit 1\n",
+        calls = calls_file.display(),
+        active = active_dir.display(),
+        overlap = overlap_marker.display(),
+    );
+    fs::write(&nix_bin, stub).unwrap();
+    fs::set_permissions(&nix_bin, fs::Permissions::from_mode(0o755)).unwrap();
+
+    // 1. Warm .#a, .#b, .#c, and duplicate .#a: deduplicates .#a to 3 evals, preserves order.
+    let warm = Command::new(NIXI_BIN)
+        .args(["dev-exec", "--warm", ".#a", ".#b", ".#c", ".#a"])
+        .current_dir(&project)
+        .env("HOME", &home)
+        .env("NIXI_HOME", &nixi_home)
+        .env("XDG_CACHE_HOME", &cache_home)
+        .env_remove("NIXI_ENGINE")
+        .output()
+        .unwrap();
+    assert_eq!(
+        warm.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&warm.stderr)
+    );
+    let stdout_lines: Vec<&str> = std::str::from_utf8(&warm.stdout).unwrap().lines().collect();
+    assert_eq!(
+        stdout_lines,
+        vec![
+            "dev-exec warm: .#a (warmed)",
+            "dev-exec warm: .#b (warmed)",
+            "dev-exec warm: .#c (warmed)",
+            "dev-exec warm: .#a (warmed)",
+        ]
+    );
+    let stderr_lines: Vec<&str> = std::str::from_utf8(&warm.stderr)
+        .unwrap()
+        .lines()
+        .filter(|l| l.starts_with("warn:"))
+        .collect();
+    assert_eq!(stderr_lines, vec!["warn:.#a", "warn:.#b", "warn:.#c"]);
+    let calls: Vec<String> = fs::read_to_string(&calls_file)
+        .unwrap()
+        .lines()
+        .map(str::to_string)
+        .collect();
+    assert_eq!(
+        calls.len(),
+        3,
+        "duplicate .#a should be deduplicated: {calls:?}"
+    );
+    if std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get) >= 2 {
+        assert!(
+            overlap_marker.exists(),
+            "expected concurrent overlap across multi-flake dev-exec --warm workers"
+        );
+    }
+
+    // 2. Mixed cache hit (.#a) + failing miss (.#fail) + succeeding miss (.#d) propagates exit 42
+    //    after emitting earlier cached lines in original order.
+    let fail_run = Command::new(NIXI_BIN)
+        .args(["dev-exec", "--warm", ".#a", ".#fail", ".#d"])
+        .current_dir(&project)
+        .env("HOME", &home)
+        .env("NIXI_HOME", &nixi_home)
+        .env("XDG_CACHE_HOME", &cache_home)
+        .env_remove("NIXI_ENGINE")
+        .output()
+        .unwrap();
+    assert_eq!(fail_run.status.code(), Some(42));
+    let fail_stdout: Vec<&str> = std::str::from_utf8(&fail_run.stdout)
+        .unwrap()
+        .lines()
+        .collect();
+    assert_eq!(fail_stdout, vec!["dev-exec warm: .#a (cached)"]);
+    let fail_stderr = String::from_utf8_lossy(&fail_run.stderr);
+    assert!(
+        fail_stderr.contains("warn:.#fail"),
+        "expected failing worker stderr flushed: {fail_stderr}"
+    );
+}
+
+#[test]
+fn gc_pins_multiple_flakes_in_parallel_deduplicates_preserves_order_and_aborts_on_failure() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    let nixi_home = dir.path().join("nixi-home");
+    let project = dir.path().join("repo");
+    let calls_file = dir.path().join("gc-calls.log");
+    let active_dir = dir.path().join("gc-active");
+    let overlap_marker = dir.path().join("gc-overlapped");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&project).unwrap();
+    fs::create_dir_all(&active_dir).unwrap();
+    fs::write(project.join("flake.nix"), "{ outputs = _: {}; }\n").unwrap();
+
+    let init = Command::new(NIXI_BIN)
+        .args(["nix", "--version"])
+        .env("HOME", &home)
+        .env("NIXI_HOME", &nixi_home)
+        .env_remove("NIXI_ENGINE")
+        .output()
+        .unwrap();
+    assert_eq!(init.status.code(), Some(0));
+
+    let nix_bin = nixi_home.join("runtime/current/bin/nix");
+    let stub = format!(
+        "#!/bin/sh\nif [ \"$1\" = \"develop\" ]; then\n  ref=\"$2\"\n  printf 'develop %s\\n' \"$ref\" >> \"{calls}\"\n  marker=\"{active}/$$\"\n  : > \"$marker\"\n  active_count=$(ls -1 \"{active}\" | wc -l)\n  if [ \"$active_count\" -ge 2 ]; then\n    : > \"{overlap}\"\n  fi\n  case \"$ref\" in\n    .#a) sleep 0.25 ;;\n    .#b) sleep 0.05 ;;\n    .#c) sleep 0.15 ;;\n    .#bad) sleep 0.10 ;;\n  esac\n  rm -f \"$marker\"\n  if [ \"$ref\" = \".#bad\" ]; then\n    echo \"pin error for .#bad\" >&2\n    exit 1\n  fi\n  exit 0\nfi\nif [ \"$1\" = \"store\" ] && [ \"$2\" = \"gc\" ]; then\n  printf 'store gc\\n' >> \"{calls}\"\n  echo \"0 store paths deleted, 0 B freed\"\n  exit 0\nfi\nexit 1\n",
+        calls = calls_file.display(),
+        active = active_dir.display(),
+        overlap = overlap_marker.display(),
+    );
+    fs::write(&nix_bin, stub).unwrap();
+    fs::set_permissions(&nix_bin, fs::Permissions::from_mode(0o755)).unwrap();
+
+    // 1. Multi-flake pin deduplicates .#a, overlaps workers, preserves output order, and runs
+    //    `store gc` only after all pins finish.
+    let ok_gc = Command::new(NIXI_BIN)
+        .args([
+            "gc",
+            "--keep-flake",
+            ".#a",
+            "--keep-flake",
+            ".#b",
+            "--keep-flake",
+            ".#c",
+            "--keep-flake",
+            ".#a",
+        ])
+        .current_dir(&project)
+        .env("HOME", &home)
+        .env("NIXI_HOME", &nixi_home)
+        .env_remove("NIXI_ENGINE")
+        .output()
+        .unwrap();
+    assert_eq!(
+        ok_gc.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&ok_gc.stderr)
+    );
+    let pinned_lines: Vec<&str> = std::str::from_utf8(&ok_gc.stdout)
+        .unwrap()
+        .lines()
+        .filter(|l| l.starts_with("Pinned GC root "))
+        .collect();
+    assert_eq!(pinned_lines.len(), 4, "stdout lines: {pinned_lines:?}");
+    assert!(pinned_lines[0].starts_with("Pinned GC root '.#a' -> "));
+    assert!(pinned_lines[1].starts_with("Pinned GC root '.#b' -> "));
+    assert!(pinned_lines[2].starts_with("Pinned GC root '.#c' -> "));
+    assert!(pinned_lines[3].starts_with("Pinned GC root '.#a' -> "));
+
+    let calls: Vec<String> = fs::read_to_string(&calls_file)
+        .unwrap()
+        .lines()
+        .map(str::to_string)
+        .collect();
+    assert_eq!(
+        calls.len(),
+        4,
+        "expected 3 unique develop pins + 1 store gc: {calls:?}"
+    );
+    assert_eq!(calls.last().map(String::as_str), Some("store gc"));
+    if std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get) >= 2 {
+        assert!(
+            overlap_marker.exists(),
+            "expected concurrent overlap across multi-flake gc pin workers"
+        );
+    }
+
+    // 2. Pin failure aborts GC before `nix store gc` and flushes captured stderr under --json.
+    fs::write(&calls_file, "").unwrap();
+    let fail_gc = Command::new(NIXI_BIN)
+        .args([
+            "gc",
+            "--keep-flake",
+            ".#a",
+            "--keep-flake",
+            ".#bad",
+            "--keep-flake",
+            ".#c",
+            "--json",
+        ])
+        .current_dir(&project)
+        .env("HOME", &home)
+        .env("NIXI_HOME", &nixi_home)
+        .env_remove("NIXI_ENGINE")
+        .output()
+        .unwrap();
+    assert_ne!(fail_gc.status.code(), Some(0));
+    let fail_err = String::from_utf8_lossy(&fail_gc.stderr);
+    assert!(
+        fail_err.contains("pin error for .#bad"),
+        "expected failing pin stderr flushed under --json: {fail_err}"
+    );
+    assert!(
+        fail_err.contains("aborting GC to protect active devShells"),
+        "expected GC abort message: {fail_err}"
+    );
+    let fail_calls = fs::read_to_string(&calls_file).unwrap();
+    assert!(
+        !fail_calls.contains("store gc"),
+        "nix store gc must not run after a pin failure:\n{fail_calls}"
+    );
+}
+
+#[test]
+fn doctor_and_gc_avoid_full_store_walks_on_populated_store() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    let nixi_home = dir.path().join("nixi-home");
+    fs::create_dir_all(&home).unwrap();
+
+    // Bootstrap nixi_home.
+    let init = Command::new(NIXI_BIN)
+        .args(["nix", "--version"])
+        .env("HOME", &home)
+        .env("NIXI_HOME", &nixi_home)
+        .env_remove("NIXI_ENGINE")
+        .output()
+        .unwrap();
+    assert_eq!(init.status.code(), Some(0));
+
+    // Populate a synthetic multi-thousand-file store (50 dirs * 50 files * 64 B = 160_000 B).
+    let store_dir = nixi_home.join("store");
+    let payload = [b'x'; 64];
+    for i in 0..50 {
+        let pkg_dir = store_dir.join(format!("pkg-{i:04}"));
+        fs::create_dir_all(&pkg_dir).unwrap();
+        for j in 0..50 {
+            fs::write(pkg_dir.join(format!("file-{j:03}.dat")), payload).unwrap();
+        }
+    }
+
+    // 1. Plain-text doctor succeeds without needing store_bytes.
+    let doc_text = Command::new(NIXI_BIN)
+        .arg("doctor")
+        .env("HOME", &home)
+        .env("NIXI_HOME", &nixi_home)
+        .output()
+        .unwrap();
+    let doc_text_out = String::from_utf8_lossy(&doc_text.stdout);
+    assert!(
+        doc_text_out.contains("nixi doctor"),
+        "stdout: {doc_text_out}"
+    );
+
+    // 2. JSON doctor computes exact store_bytes across all 2,500 files.
+    let doc_json = Command::new(NIXI_BIN)
+        .args(["doctor", "--json"])
+        .env("HOME", &home)
+        .env("NIXI_HOME", &nixi_home)
+        .output()
+        .unwrap();
+    let doc_json_out = String::from_utf8_lossy(&doc_json.stdout);
+    assert!(
+        doc_json_out.contains("\"store_bytes\": 160000"),
+        "expected exact store_bytes in doctor --json:\n{doc_json_out}"
+    );
+
+    // 3. Live GC with zero deleted paths reports 0 bytes immediately.
+    let nix_bin = nixi_home.join("runtime/current/bin/nix");
+    fs::write(
+        &nix_bin,
+        "#!/bin/sh\nif [ \"$1\" = \"store\" ] && [ \"$2\" = \"gc\" ]; then\n  echo \"0 store paths deleted, 0.00 MiB freed\"\n  exit 0\nfi\nexit 1\n",
+    )
+    .unwrap();
+    fs::set_permissions(&nix_bin, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let gc_zero = Command::new(NIXI_BIN)
+        .args(["gc", "--json"])
+        .current_dir(dir.path())
+        .env("HOME", &home)
+        .env("NIXI_HOME", &nixi_home)
+        .env_remove("NIXI_ENGINE")
+        .output()
+        .unwrap();
+    assert_eq!(gc_zero.status.code(), Some(0));
+    let gc_zero_out = String::from_utf8_lossy(&gc_zero.stdout);
+    assert!(
+        gc_zero_out.contains("\"reclaimed_bytes\": 0")
+            && gc_zero_out.contains("\"reclaimed_paths\": 0"),
+        "stdout: {gc_zero_out}"
+    );
+
+    // 4. Live GC parses Nix's freed-byte summary without walking the store.
+    fs::write(
+        &nix_bin,
+        "#!/bin/sh\nif [ \"$1\" = \"store\" ] && [ \"$2\" = \"gc\" ]; then\n  echo \"2 store paths deleted, 1.50 MiB freed\"\n  exit 0\nfi\nexit 1\n",
+    )
+    .unwrap();
+    fs::set_permissions(&nix_bin, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let gc_parsed = Command::new(NIXI_BIN)
+        .args(["gc", "--json"])
+        .current_dir(dir.path())
+        .env("HOME", &home)
+        .env("NIXI_HOME", &nixi_home)
+        .env_remove("NIXI_ENGINE")
+        .output()
+        .unwrap();
+    assert_eq!(gc_parsed.status.code(), Some(0));
+    let gc_parsed_out = String::from_utf8_lossy(&gc_parsed.stdout);
+    assert!(
+        gc_parsed_out.contains("\"reclaimed_bytes\": 1572864")
+            && gc_parsed_out.contains("\"reclaimed_paths\": 2"),
+        "stdout: {gc_parsed_out}"
+    );
 }
